@@ -1,0 +1,38 @@
+# Copy this file to wrangler.production.toml and replace every placeholder
+# with the IDs created in the target Cloudflare account.
+name = "tg-category-worker-production"
+main = "src/index.ts"
+compatibility_date = "2026-09-01"
+
+[vars]
+ENVIRONMENT = "production"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tg-category-db-production"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[ai]
+binding = "AI"
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[r2_buckets]]
+binding = "ASSETS"
+bucket_name = "REPLACE_WITH_R2_BUCKET_NAME"
+
+[[queues.producers]]
+binding = "DELIVERY_QUEUE"
+queue = "REPLACE_WITH_QUEUE_NAME"
+
+[[queues.consumers]]
+queue = "REPLACE_WITH_QUEUE_NAME"
+max_batch_size = 2
+max_batch_timeout = 1
+max_retries = 2
+
+[triggers]
+crons = ["*/15 * * * *"]

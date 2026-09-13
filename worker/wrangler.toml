@@ -1,0 +1,72 @@
+name = "tg-category-worker"
+main = "src/index.ts"
+compatibility_date = "2026-09-01"
+
+# Local `wrangler dev --local` bindings. Production IDs live under [env.production].
+[[d1_databases]]
+binding = "DB"
+database_name = "tg-category-db"
+database_id = "local"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "local-cache"
+
+[[r2_buckets]]
+binding = "ASSETS"
+bucket_name = "tg-category-assets"
+
+[[queues.producers]]
+binding = "DELIVERY_QUEUE"
+queue = "tg-category-delivery"
+
+[[queues.consumers]]
+queue = "tg-category-delivery"
+max_batch_size = 2
+max_batch_timeout = 1
+max_retries = 2
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[env.production]
+name = "tg-guanlipindao"
+account_id = "a87d831e7a1a66afec45ebff1af3bf13"
+workers_dev = true
+
+[env.production.vars]
+ENVIRONMENT = "production"
+
+[env.production.assets]
+directory = "../web/dist"
+binding = "SITE"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/health"]
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "tg-guanlipindao-db-production"
+database_id = "357e85fb-4fb8-4d6e-b95c-2918ee62aa2f"
+migrations_dir = "migrations"
+
+[[env.production.kv_namespaces]]
+binding = "CACHE"
+id = "98d41370ceaf4c98b0e67c7b91a47642"
+
+[[env.production.r2_buckets]]
+binding = "ASSETS"
+bucket_name = "tg-guanlipindao-media-production"
+
+[[env.production.queues.producers]]
+binding = "DELIVERY_QUEUE"
+queue = "tg-guanlipindao-dispatch-production"
+
+[[env.production.queues.consumers]]
+queue = "tg-guanlipindao-dispatch-production"
+max_batch_size = 2
+max_batch_timeout = 1
+max_retries = 2
+
+[env.production.triggers]
+crons = ["*/15 * * * *"]
