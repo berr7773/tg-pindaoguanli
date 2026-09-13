@@ -150,6 +150,27 @@ export interface ComposedPost {
   channels: Array<{ name: string; username: string | null; chatId: string }>;
   createdAt: string;
   publishedAt: string | null;
+  kind?: 'article' | 'ad';
+}
+
+export interface AdPost {
+  id: string;
+  categoryId: string;
+  name: string;
+  content: string;
+  imageUrl: string;
+  buttons: Array<{ label: string; url: string }>;
+  status: 'ACTIVE' | 'INACTIVE';
+  lastPublishedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdPoolSettings {
+  enabled: boolean;
+  intervalDays: number;
+  lastPublishedAt: string | null;
+  nextEligibleAt: string | null;
 }
 
 export interface PublishSchedule {

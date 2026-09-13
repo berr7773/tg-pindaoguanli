@@ -202,7 +202,7 @@ function parseTitleList(raw: string, count: number) {
 
 async function aiText(env: Env, user: string, system = telegramSystemPrompt) {
   const settings = await getAiSettings(env);
-  const response = await fetch(aiEndpoint(settings.base_url, 'chat/completions'), { method: 'POST', headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: settings.text_model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }) });
+  const response = await fetch(aiEndpoint(settings.base_url, 'chat/completions'), { method: 'POST', headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: settings.text_model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }), signal: AbortSignal.timeout(45_000) });
   if (!response.ok) throw new Error(`阿里云文本模型调用失败（${response.status}）`);
   const result = await response.json<{ choices?: Array<{ message?: { content?: string } }> }>();
   const content = result.choices?.[0]?.message?.content?.trim();
@@ -233,7 +233,12 @@ async function generateArticleBody(env: Env, ctx: PromptContext, title: string, 
 
 async function aiImage(env: Env, prompt: string, width: number, height: number) {
   const settings = await getAiSettings(env);
-  const response = await fetch(aiEndpoint(settings.base_url, 'images/generations'), { method: 'POST', headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: settings.image_model, prompt, size: `${width}x${height}`, n: 1 }) });
+  const response = await fetch(aiEndpoint(settings.base_url, 'images/generations'), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: settings.image_model, prompt, size: `${width}x${height}`, n: 1 }),
+    signal: AbortSignal.timeout(55_000),
+  });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({})) as { error?: { message?: string }; message?: string };
     const detail = payload.error?.message || payload.message;
@@ -241,33 +246,49 @@ async function aiImage(env: Env, prompt: string, width: number, height: number) 
   }
   const result = await response.json<{ data?: Array<{ b64_json?: string; url?: string }> }>();
   const image = result.data?.[0];
+  if (image?.url) {
+    const imageResponse = await fetch(image.url, { signal: AbortSignal.timeout(55_000) });
+    if (imageResponse.ok) return imageResponse.arrayBuffer();
+  }
   if (image?.b64_json) {
     const binary = atob(image.b64_json); const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
     return bytes.buffer;
   }
-  if (image?.url) {
-    const imageResponse = await fetch(image.url);
-    if (imageResponse.ok) return imageResponse.arrayBuffer();
-  }
   throw new Error('阿里云图片模型没有返回图片');
 }
 
 type ThumbnailJob = { type: 'thumbnail'; tenantId: string; thumbnailId: string };
+type TitlesJob = { type: 'titles'; tenantId: string; categoryId: string; titleIds: string[] };
+type ArticleJob = { type: 'article'; tenantId: string; articleId: string };
+type ProductionJob = ThumbnailJob | TitlesJob | ArticleJob;
+type JobResult = 'done' | 'busy';
 
-function isTransientImageError(error: unknown) {
-  const text = error instanceof Error ? error.message : String(error);
-  return /（(?:429|5\d\d)）/.test(text) || /network|timeout|fetch/i.test(text);
+const STALE_RUNNING_MS = 75_000;
+const QUEUED_REDISPATCH_MS = 40_000;
+
+function isTransientAiError(error: unknown) {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  return /（(?:429|5\d\d)）/.test(text) || /network|timeout|fetch|abort/i.test(text);
 }
 
-async function claimThumbnailJob(env: Env, tenantId: string, thumbnailId: string) {
-  const result = await env.DB.prepare("UPDATE ai_thumbnails SET status = 'RUNNING', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'QUEUED'").bind(now(), thumbnailId, tenantId).run();
+function staleCutoffIso(ms: number) {
+  return new Date(Date.now() - ms).toISOString();
+}
+
+async function claimQueuedOrStale(env: Env, table: 'ai_titles' | 'ai_articles' | 'ai_thumbnails', id: string, tenantId: string) {
+  const result = await env.DB.prepare(`UPDATE ${table} SET status = 'RUNNING', updated_at = ? WHERE id = ? AND tenant_id = ? AND (status = 'QUEUED' OR (status = 'RUNNING' AND IFNULL(updated_at, created_at) < ?))`).bind(now(), id, tenantId, staleCutoffIso(STALE_RUNNING_MS)).run();
   return Number(result.meta.changes ?? 0) > 0;
 }
 
-async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: string) {
-  const claimed = await claimThumbnailJob(env, tenantId, thumbnailId);
-  if (!claimed) return;
+async function productionRowBusy(env: Env, table: 'ai_titles' | 'ai_articles' | 'ai_thumbnails', id: string, tenantId: string) {
+  const row = await env.DB.prepare(`SELECT status FROM ${table} WHERE id = ? AND tenant_id = ? LIMIT 1`).bind(id, tenantId).first<{ status: string }>();
+  return row?.status === 'QUEUED' || row?.status === 'RUNNING';
+}
+
+async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: string): Promise<JobResult> {
+  const claimed = await claimQueuedOrStale(env, 'ai_thumbnails', thumbnailId, tenantId);
+  if (!claimed) return (await productionRowBusy(env, 'ai_thumbnails', thumbnailId, tenantId)) ? 'busy' : 'done';
   const row = await env.DB.prepare(`
     SELECT t.id, t.category_id, t.article_title, c.name AS category_name, p.name AS parent_name
     FROM ai_thumbnails t
@@ -276,7 +297,7 @@ async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: stri
     WHERE t.id = ? AND t.tenant_id = ?
     LIMIT 1
   `).bind(thumbnailId, tenantId).first<{ id: string; category_id: string; article_title: string; category_name: string | null; parent_name: string | null }>();
-  if (!row) return;
+  if (!row) return 'done';
   try {
     const settings = await getAiSettings(env);
     const domain = [row.parent_name, row.category_name].filter(Boolean).join(' / ');
@@ -293,68 +314,211 @@ async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: stri
     await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'SUCCESS', row.article_title, `缩略图生成成功（${settings.thumbnail_width}x${settings.thumbnail_height}）`);
   } catch (error) {
     const message = error instanceof Error ? error.message : '缩略图生成失败';
-    if (isTransientImageError(error)) {
+    if (isTransientAiError(error)) {
       await env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'").bind(now(), row.id, tenantId).run();
       throw error;
     }
     await env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', updated_at = ? WHERE id = ? AND tenant_id = ?").bind(now(), row.id, tenantId).run();
     await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'FAILED', row.article_title, message);
   }
+  return 'done';
 }
 
-async function processThumbnailJobs(env: Env, jobs: ThumbnailJob[], concurrency = 2) {
+async function claimTitleBatch(env: Env, tenantId: string, titleIds: string[]) {
+  if (!titleIds.length) return [] as string[];
+  const claimed: string[] = [];
+  for (const id of titleIds) {
+    if (await claimQueuedOrStale(env, 'ai_titles', id, tenantId)) claimed.push(id);
+  }
+  return claimed;
+}
+
+async function processTitlesJob(env: Env, tenantId: string, categoryId: string, titleIds: string[]): Promise<JobResult> {
+  const claimed = await claimTitleBatch(env, tenantId, titleIds);
+  if (!claimed.length) {
+    for (const id of titleIds) {
+      if (await productionRowBusy(env, 'ai_titles', id, tenantId)) return 'busy';
+    }
+    return 'done';
+  }
+  const placeholders = claimed.map(() => '?').join(',');
+  const rows = await env.DB.prepare(`SELECT id, topic, instruction FROM ai_titles WHERE id IN (${placeholders}) AND tenant_id = ? AND category_id = ? ORDER BY created_at ASC`).bind(...claimed, tenantId, categoryId).all<{ id: string; topic: string; instruction: string | null }>();
+  const pending = rows.results ?? [];
+  if (!pending.length) return 'done';
+  const topic = pending[0]!.topic;
+  const override = pending[0]!.instruction?.trim() || undefined;
+  const ctx = await loadPromptContext(env.DB, categoryId, tenantId);
+  const timestamp = now();
+  if (!ctx) {
+    await env.DB.prepare(`UPDATE ai_titles SET status = 'FAILED', updated_at = ? WHERE id IN (${placeholders}) AND tenant_id = ?`).bind(timestamp, ...claimed, tenantId).run();
+    await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'FAILED', topic, '一级分类不存在或无权访问');
+    return 'done';
+  }
+  try {
+    const aiTitles = await generateTitleList(env, ctx, topic, claimed.length, override);
+    const statements = pending.map((row, index) => {
+      const title = aiTitles?.[index] ?? `${topic}：${['趋势变化', '实战方法', '关键数据', '避坑指南', '最新观察'][index % 5]}${index + 1}`;
+      return env.DB.prepare("UPDATE ai_titles SET title = ?, status = 'COMPLETED', updated_at = ? WHERE id = ? AND tenant_id = ?").bind(title, timestamp, row.id, tenantId);
+    });
+    await env.DB.batch(statements);
+    await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'SUCCESS', topic, `成功生成 ${pending.length} 个标题`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '标题生成失败';
+    if (isTransientAiError(error)) {
+      await env.DB.prepare(`UPDATE ai_titles SET status = 'QUEUED', updated_at = ? WHERE id IN (${placeholders}) AND tenant_id = ? AND status = 'RUNNING'`).bind(timestamp, ...claimed, tenantId).run();
+      throw error;
+    }
+    await env.DB.prepare(`UPDATE ai_titles SET status = 'FAILED', updated_at = ? WHERE id IN (${placeholders}) AND tenant_id = ?`).bind(timestamp, ...claimed, tenantId).run();
+    await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'FAILED', topic, message);
+  }
+  return 'done';
+}
+
+async function processArticleJob(env: Env, tenantId: string, articleId: string): Promise<JobResult> {
+  const claimed = await claimQueuedOrStale(env, 'ai_articles', articleId, tenantId);
+  if (!claimed) return (await productionRowBusy(env, 'ai_articles', articleId, tenantId)) ? 'busy' : 'done';
+  const row = await env.DB.prepare(`
+    SELECT a.id, a.category_id, a.title, t.topic, t.instruction
+    FROM ai_articles a
+    INNER JOIN ai_titles t ON t.id = a.title_id AND t.tenant_id = a.tenant_id
+    WHERE a.id = ? AND a.tenant_id = ?
+    LIMIT 1
+  `).bind(articleId, tenantId).first<{ id: string; category_id: string; title: string; topic: string; instruction: string | null }>();
+  if (!row) return 'done';
+  const ctx = await loadPromptContext(env.DB, row.category_id, tenantId);
+  const timestamp = now();
+  if (!ctx) {
+    await env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', updated_at = ? WHERE id = ? AND tenant_id = ?").bind(timestamp, row.id, tenantId).run();
+    await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'FAILED', row.title, '一级分类不存在或无权访问');
+    return 'done';
+  }
+  try {
+    const override = row.instruction?.trim() || undefined;
+    const content = await generateArticleBody(env, ctx, row.title, row.topic, override);
+    await env.DB.prepare("UPDATE ai_articles SET content = ?, status = 'COMPLETED', updated_at = ? WHERE id = ? AND tenant_id = ?").bind(content, timestamp, row.id, tenantId).run();
+    await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'SUCCESS', row.title, '文章生成成功');
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '文章生成失败';
+    if (isTransientAiError(error)) {
+      await env.DB.prepare("UPDATE ai_articles SET status = 'QUEUED', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'").bind(timestamp, row.id, tenantId).run();
+      throw error;
+    }
+    await env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', updated_at = ? WHERE id = ? AND tenant_id = ?").bind(timestamp, row.id, tenantId).run();
+    await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'FAILED', row.title, message);
+  }
+  return 'done';
+}
+
+async function runProductionJob(env: Env, job: ProductionJob): Promise<JobResult> {
+  if (job.type === 'titles' && job.tenantId && job.categoryId && job.titleIds?.length) {
+    return processTitlesJob(env, job.tenantId, job.categoryId, job.titleIds);
+  }
+  if (job.type === 'article' && job.tenantId && job.articleId) {
+    return processArticleJob(env, job.tenantId, job.articleId);
+  }
+  if (job.type === 'thumbnail' && job.tenantId && job.thumbnailId) {
+    return processThumbnailJob(env, job.tenantId, job.thumbnailId);
+  }
+  return 'done';
+}
+
+async function processProductionJobs(env: Env, jobs: ProductionJob[], concurrency = 1) {
   let index = 0;
   async function next(): Promise<void> {
     while (index < jobs.length) {
       const job = jobs[index];
       index += 1;
       if (!job) return;
-      await processThumbnailJob(env, job.tenantId, job.thumbnailId).catch(async (error) => {
-        if (!isTransientImageError(error)) return;
+      await runProductionJob(env, job).catch(async (error) => {
+        if (!isTransientAiError(error)) return;
         await new Promise((resolve) => setTimeout(resolve, 1500));
-        await processThumbnailJob(env, job.tenantId, job.thumbnailId).catch(() => undefined);
+        await runProductionJob(env, job).catch(() => undefined);
       });
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => next()));
 }
 
-async function enqueueThumbnailJobs(env: Env, ctx: { waitUntil(promise: Promise<unknown>): void } | undefined, jobs: ThumbnailJob[]) {
-  if (!jobs.length) return;
-  if (env.DELIVERY_QUEUE) {
-    await Promise.all(jobs.map((job) => env.DELIVERY_QUEUE!.send(job))).catch(() => undefined);
-  }
-  if (ctx) ctx.waitUntil(processThumbnailJobs(env, jobs));
-  else await processThumbnailJobs(env, jobs);
+async function dispatchProductionJobs(env: Env, jobs: ProductionJob[]) {
+  if (!jobs.length || !env.DELIVERY_QUEUE) return false;
+  await Promise.all(jobs.map((job) => env.DELIVERY_QUEUE!.send(job)));
+  return true;
 }
 
-async function recoverThumbnailJobs(env: Env) {
-  const pending = await env.DB.prepare("SELECT id, tenant_id, status, updated_at, created_at FROM ai_thumbnails WHERE status IN ('QUEUED', 'RUNNING') LIMIT 50").all<{ id: string; tenant_id: string; status: string; updated_at: string | null; created_at: string }>();
-  const jobs: ThumbnailJob[] = [];
-  const nowMs = Date.now();
-  for (const row of pending.results ?? []) {
-    const stamp = Date.parse(row.updated_at || row.created_at);
-    const age = Number.isFinite(stamp) ? nowMs - stamp : 0;
-    if (row.status === 'RUNNING' && age > 10 * 60 * 1000) {
-      await env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'").bind(now(), row.id, row.tenant_id).run();
+async function enqueueProductionJobs(env: Env, ctx: { waitUntil(promise: Promise<unknown>): void } | undefined, jobs: ProductionJob[]) {
+  if (!jobs.length) return;
+  try {
+    if (await dispatchProductionJobs(env, jobs)) return;
+  } catch { /* local fallback below */ }
+  if (ctx) ctx.waitUntil(processProductionJobs(env, jobs));
+  else await processProductionJobs(env, jobs);
+}
+
+function jobAgeMs(updatedAt: string | null | undefined, createdAt: string) {
+  const stamp = Date.parse(updatedAt || createdAt);
+  return Number.isFinite(stamp) ? Date.now() - stamp : 0;
+}
+
+async function recoverProductionJobs(env: Env) {
+  const [titles, articles, thumbs] = await Promise.all([
+    env.DB.prepare("SELECT id, tenant_id, category_id, status, updated_at, created_at FROM ai_titles WHERE status IN ('QUEUED', 'RUNNING') LIMIT 80").all<{ id: string; tenant_id: string; category_id: string; status: string; updated_at: string | null; created_at: string }>(),
+    env.DB.prepare("SELECT id, tenant_id, status, updated_at, created_at FROM ai_articles WHERE status IN ('QUEUED', 'RUNNING') LIMIT 50").all<{ id: string; tenant_id: string; status: string; updated_at: string | null; created_at: string }>(),
+    env.DB.prepare("SELECT id, tenant_id, status, updated_at, created_at FROM ai_thumbnails WHERE status IN ('QUEUED', 'RUNNING') LIMIT 50").all<{ id: string; tenant_id: string; status: string; updated_at: string | null; created_at: string }>(),
+  ]);
+  const jobs: ProductionJob[] = [];
+  const titleGroups = new Map<string, { tenantId: string; categoryId: string; ids: string[] }>();
+  const timestamp = now();
+  for (const row of titles.results ?? []) {
+    const age = jobAgeMs(row.updated_at, row.created_at);
+    const staleRunning = row.status === 'RUNNING' && age > STALE_RUNNING_MS;
+    const staleQueued = row.status === 'QUEUED' && age > QUEUED_REDISPATCH_MS;
+    if (!staleRunning && !staleQueued) continue;
+    if (staleRunning) await env.DB.prepare("UPDATE ai_titles SET status = 'QUEUED', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'").bind(timestamp, row.id, row.tenant_id).run();
+    else await env.DB.prepare('UPDATE ai_titles SET updated_at = ? WHERE id = ? AND tenant_id = ? AND status = \'QUEUED\'').bind(timestamp, row.id, row.tenant_id).run();
+    const key = `${row.tenant_id}:${row.category_id}`;
+    const group = titleGroups.get(key) ?? { tenantId: row.tenant_id, categoryId: row.category_id, ids: [] };
+    group.ids.push(row.id);
+    titleGroups.set(key, group);
+  }
+  for (const group of titleGroups.values()) jobs.push({ type: 'titles', tenantId: group.tenantId, categoryId: group.categoryId, titleIds: group.ids });
+  for (const row of articles.results ?? []) {
+    const age = jobAgeMs(row.updated_at, row.created_at);
+    if (row.status === 'RUNNING' && age > STALE_RUNNING_MS) {
+      await env.DB.prepare("UPDATE ai_articles SET status = 'QUEUED', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'").bind(timestamp, row.id, row.tenant_id).run();
+      jobs.push({ type: 'article', tenantId: row.tenant_id, articleId: row.id });
+    } else if (row.status === 'QUEUED' && age > QUEUED_REDISPATCH_MS) {
+      await env.DB.prepare("UPDATE ai_articles SET updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'QUEUED'").bind(timestamp, row.id, row.tenant_id).run();
+      jobs.push({ type: 'article', tenantId: row.tenant_id, articleId: row.id });
+    }
+  }
+  for (const row of thumbs.results ?? []) {
+    const age = jobAgeMs(row.updated_at, row.created_at);
+    if (row.status === 'RUNNING' && age > STALE_RUNNING_MS) {
+      await env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'").bind(timestamp, row.id, row.tenant_id).run();
       jobs.push({ type: 'thumbnail', tenantId: row.tenant_id, thumbnailId: row.id });
-    } else if (row.status === 'QUEUED' && age > 30 * 1000) {
+    } else if (row.status === 'QUEUED' && age > QUEUED_REDISPATCH_MS) {
+      await env.DB.prepare("UPDATE ai_thumbnails SET updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'QUEUED'").bind(timestamp, row.id, row.tenant_id).run();
       jobs.push({ type: 'thumbnail', tenantId: row.tenant_id, thumbnailId: row.id });
     }
   }
-  if (jobs.length) await processThumbnailJobs(env, jobs);
+  if (!jobs.length) return;
+  try {
+    if (await dispatchProductionJobs(env, jobs)) return;
+  } catch { /* fall through */ }
+  await processProductionJobs(env, jobs);
 }
 
-async function handleThumbnailQueue(batch: MessageBatch<ThumbnailJob>, env: Env) {
+async function handleProductionQueue(batch: MessageBatch<ProductionJob>, env: Env) {
   for (const message of batch.messages) {
     const job = message.body;
-    if (!job || job.type !== 'thumbnail' || !job.tenantId || !job.thumbnailId) {
+    if (!job || (job.type !== 'titles' && job.type !== 'article' && job.type !== 'thumbnail')) {
       message.ack();
       continue;
     }
     try {
-      await processThumbnailJob(env, job.tenantId, job.thumbnailId);
-      message.ack();
+      const result = await runProductionJob(env, job);
+      if (result === 'busy') message.retry();
+      else message.ack();
     } catch {
       message.retry();
     }
@@ -534,8 +698,36 @@ async function telegramCall(token: string, method: string, body: BodyInit, json 
   if (!response.ok || !result.ok) throw new Error(result.description || 'Telegram 发送失败');
 }
 
-async function sendTelegramPost(token: string, chatId: string, text: string, photo: ArrayBuffer | null, markup: unknown, silent = false) {
-  if (photo) {
+async function fetchRemoteImage(url: string) {
+  const response = await fetch(url, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(20_000) });
+  if (!response.ok) return null;
+  const length = Number(response.headers.get('content-length') ?? 0);
+  if (length > 10 * 1024 * 1024) return null;
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength > 10 * 1024 * 1024) return null;
+  const contentType = response.headers.get('content-type') || 'image/jpeg';
+  return { buffer, contentType: contentType.startsWith('image/') ? contentType : 'image/jpeg' };
+}
+
+async function sendTelegramPost(token: string, chatId: string, text: string, photo: ArrayBuffer | string | null, markup: unknown, silent = false) {
+  if (typeof photo === 'string' && /^https?:\/\//i.test(photo)) {
+    try {
+      await telegramCall(token, 'sendPhoto', JSON.stringify({
+        chat_id: chatId,
+        photo,
+        caption: text,
+        disable_notification: silent || undefined,
+        reply_markup: markup,
+      }), true);
+      return;
+    } catch {
+      const fetched = await fetchRemoteImage(photo);
+      if (!fetched) throw new Error('图片地址无法下载，请换成可公开访问的 https 图片');
+      await sendTelegramPost(token, chatId, text, fetched.buffer, markup, silent);
+      return;
+    }
+  }
+  if (photo && typeof photo !== 'string') {
     const form = new FormData();
     form.set('chat_id', chatId);
     form.set('caption', text);
@@ -546,6 +738,98 @@ async function sendTelegramPost(token: string, chatId: string, text: string, pho
     return;
   }
   await telegramCall(token, 'sendMessage', JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true, disable_notification: silent || undefined, reply_markup: markup }), true);
+}
+
+function adNameFromContent(content: string, name?: string) {
+  const trimmed = name?.trim();
+  if (trimmed) return trimmed.slice(0, 80);
+  return content.trim().split(/\n/)[0]?.slice(0, 80) || '广告帖';
+}
+
+function parseAdButtons(raw: unknown): Array<{ label: string; url: string }> {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is { label: string; url: string } => item && typeof item.label === 'string' && typeof item.url === 'string').map((item) => ({ label: item.label.trim(), url: item.url.trim() }));
+  }
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parseAdButtons(parsed);
+  } catch {
+    return [];
+  }
+}
+
+function mapAdPost(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    categoryId: String(row.category_id),
+    name: String(row.name),
+    content: String(row.content),
+    imageUrl: String(row.image_url),
+    buttons: parseAdButtons(row.buttons),
+    status: String(row.status) === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+    lastPublishedAt: row.last_published_at ? String(row.last_published_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+const adPostSchema = z.object({
+  name: z.string().trim().max(80).optional(),
+  content: z.string().trim().min(1).max(4096),
+  imageUrl: z.string().trim().url().max(1000),
+  buttons: z.array(z.object({ label: z.string().trim().min(1).max(80), url: z.string().url().max(500) })).max(12).optional(),
+  status: z.enum(['ACTIVE', 'INACTIVE']).optional(),
+});
+
+async function publishAdPost(env: Env, tenantId: string, categoryId: string, adId: string): Promise<PublishAttempt> {
+  const empty: PublishAttempt = { ok: false, sent: [], failed: [], truncated: false, publishedAt: null };
+  const boundary = await getCategoryBoundary(env.DB, categoryId, tenantId);
+  if (!boundary?.parent_id) return { ...empty, error: '广告发布只属于二级分类' };
+  const ad = await env.DB.prepare('SELECT * FROM ad_posts WHERE id = ? AND category_id = ? AND tenant_id = ? LIMIT 1').bind(adId, categoryId, tenantId).first<Record<string, unknown>>();
+  if (!ad) return { ...empty, error: '广告帖不存在或无权访问' };
+  const bot = await env.DB.prepare("SELECT token_ciphertext FROM bots WHERE category_id = ? AND tenant_id = ? AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' ORDER BY status = 'ACTIVE' DESC, updated_at DESC LIMIT 1").bind(boundary.parent_id, tenantId).first<{ token_ciphertext: string }>();
+  if (!bot) return { ...empty, error: '请先在一级分类添加带有效 Token 的机器人' };
+  const channels = await env.DB.prepare("SELECT name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY updated_at DESC").bind(categoryId, tenantId).all<{ name: string; chat_id: string }>();
+  const targets = channels.results ?? [];
+  if (!targets.length) return { ...empty, error: '还没有启用中的频道，无法发布' };
+  const markup = telegramReplyMarkup(parseAdButtons(ad.buttons));
+  const clipped = clipTelegramText(String(ad.content), 1024);
+  const sent: Array<{ name: string; chatId: string }> = [];
+  const failedList: Array<{ name: string; chatId: string; message: string }> = [];
+  for (const row of targets) {
+    try {
+      await sendTelegramPost(bot.token_ciphertext, row.chat_id, clipped.text, String(ad.image_url), markup, false);
+      sent.push({ name: row.name, chatId: row.chat_id });
+    } catch (error) {
+      failedList.push({ name: row.name, chatId: row.chat_id, message: error instanceof Error ? error.message : '发送失败' });
+    }
+  }
+  const publishedAt = sent.length ? now() : (ad.last_published_at ? String(ad.last_published_at) : null);
+  if (sent.length) {
+    await env.DB.prepare('UPDATE ad_posts SET last_published_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?').bind(publishedAt, now(), adId, tenantId).run();
+  }
+  if (!sent.length) {
+    const detail = failedList.length === 1 ? `${failedList[0].name} 发送失败：${failedList[0].message}` : `发送失败：${failedList.map((item) => `${item.name}（${item.message}）`).join('；')}`;
+    return { ok: false, error: detail, sent, failed: failedList, truncated: clipped.truncated, publishedAt };
+  }
+  return { ok: true, sent, failed: failedList, truncated: clipped.truncated, publishedAt };
+}
+
+async function drainDueAdPublishes(env: Env) {
+  const categories = await env.DB.prepare("SELECT id, tenant_id, ad_interval_days, ad_last_published_at FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND ad_pool_enabled = 1 AND ad_interval_days > 0").all<{ id: string; tenant_id: string; ad_interval_days: number; ad_last_published_at: string | null }>();
+  for (const category of categories.results ?? []) {
+    const days = Number(category.ad_interval_days ?? 0);
+    if (days <= 0) continue;
+    if (category.ad_last_published_at && Date.now() - Date.parse(category.ad_last_published_at) < days * 24 * 60 * 60 * 1000) continue;
+    const ad = await env.DB.prepare("SELECT id, name FROM ad_posts WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY last_published_at ASC, created_at ASC LIMIT 1").bind(category.id, category.tenant_id).first<{ id: string; name: string }>();
+    if (!ad) continue;
+    const result = await publishAdPost(env, category.tenant_id, category.id, ad.id);
+    if (result.ok && result.publishedAt) {
+      await env.DB.prepare('UPDATE categories SET ad_last_published_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?').bind(result.publishedAt, now(), category.id, category.tenant_id).run();
+    }
+    await writeGenerationLog(env.DB, category.tenant_id, category.id, 'ARTICLE', result.ok ? 'SUCCESS' : 'FAILED', ad.name, result.ok ? '广告池自动推送成功' : `广告池自动推送失败：${result.error ?? '未知错误'}`).catch(() => undefined);
+  }
 }
 
 const completePostExists = `EXISTS (SELECT 1 FROM ai_thumbnails thumbnail WHERE thumbnail.article_id = article.id AND thumbnail.tenant_id = article.tenant_id AND thumbnail.status = 'COMPLETED')`;
@@ -819,6 +1103,7 @@ function registerApi(prefix: string) {
     if (account.is_super_admin) return c.json({ error: 'cannot_delete_admin', message: '不能删除总控账号' }, 400);
     await deleteWorkspaceObjects(c.env.ASSETS, account.workspace_id);
     await c.env.DB.batch([
+      c.env.DB.prepare('DELETE FROM ad_posts WHERE tenant_id = ?').bind(account.workspace_id),
       c.env.DB.prepare('DELETE FROM ai_thumbnails WHERE tenant_id = ?').bind(account.workspace_id),
       c.env.DB.prepare('DELETE FROM ai_articles WHERE tenant_id = ?').bind(account.workspace_id),
       c.env.DB.prepare('DELETE FROM ai_titles WHERE tenant_id = ?').bind(account.workspace_id),
@@ -1057,6 +1342,111 @@ function registerApi(prefix: string) {
     return c.json({ ok: true, id: postId });
   });
 
+  app.get(`${prefix}/categories/:categoryId/ads`, async (c) => {
+    const categoryId = c.req.param('categoryId'); const tenantId = c.get('tenantId');
+    const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
+    if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
+    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
+    const [rows, settings, channels] = await Promise.all([
+      c.env.DB.prepare('SELECT * FROM ad_posts WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 100').bind(categoryId, tenantId).all<Record<string, unknown>>(),
+      c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_days, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_days: number; ad_last_published_at: string | null }>(),
+      c.env.DB.prepare("SELECT name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY updated_at DESC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
+    ]);
+    const enabled = Number(settings?.ad_pool_enabled ?? 0) === 1;
+    const intervalDays = Math.max(0, Number(settings?.ad_interval_days ?? 7));
+    const lastPublishedAt = settings?.ad_last_published_at ?? null;
+    const nextEligibleAt = enabled && intervalDays > 0 ? nextPublishAt(lastPublishedAt, intervalDays * 24) : null;
+    const targets = (channels.results ?? []).map((row) => ({ name: String(row.name), username: row.username ? String(row.username) : null, chatId: String(row.chat_id) }));
+    return c.json({
+      data: (rows.results ?? []).map(mapAdPost),
+      pool: { enabled, intervalDays, lastPublishedAt, nextEligibleAt },
+      channels: targets,
+    });
+  });
+
+  app.patch(`${prefix}/categories/:categoryId/ad-pool`, async (c) => {
+    const categoryId = c.req.param('categoryId'); const tenantId = c.get('tenantId');
+    const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
+    if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
+    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
+    const parsed = z.object({ enabled: z.boolean().optional(), intervalDays: z.number().int().min(1).max(90).optional() }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请设置是否开启，以及 1-90 天的推送间隔', details: parsed.error.flatten() }, 400);
+    if (parsed.data.enabled === undefined && parsed.data.intervalDays === undefined) return c.json({ error: 'invalid_request', message: '没有要更新的广告池设置' }, 400);
+    const updates: string[] = []; const values: unknown[] = [];
+    if (parsed.data.enabled !== undefined) { updates.push('ad_pool_enabled = ?'); values.push(parsed.data.enabled ? 1 : 0); }
+    if (parsed.data.intervalDays !== undefined) { updates.push('ad_interval_days = ?'); values.push(parsed.data.intervalDays); }
+    updates.push('updated_at = ?');
+    values.push(now(), categoryId, tenantId);
+    await c.env.DB.prepare(`UPDATE categories SET ${updates.join(', ')} WHERE id = ? AND tenant_id = ?`).bind(...values).run();
+    const settings = await c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_days, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_days: number; ad_last_published_at: string | null }>();
+    const enabled = Number(settings?.ad_pool_enabled ?? 0) === 1;
+    const intervalDays = Math.max(0, Number(settings?.ad_interval_days ?? 7));
+    const lastPublishedAt = settings?.ad_last_published_at ?? null;
+    return c.json({ data: { enabled, intervalDays, lastPublishedAt, nextEligibleAt: enabled && intervalDays > 0 ? nextPublishAt(lastPublishedAt, intervalDays * 24) : null } });
+  });
+
+  app.post(`${prefix}/categories/:categoryId/ads`, async (c) => {
+    const categoryId = c.req.param('categoryId'); const tenantId = c.get('tenantId');
+    const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
+    if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
+    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
+    const parsed = adPostSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请填写图片地址、文案，按钮链接需为有效 URL', details: parsed.error.flatten() }, 400);
+    const timestamp = now();
+    const id = newId('ad');
+    const content = parsed.data.content;
+    const name = adNameFromContent(content, parsed.data.name);
+    const buttons = JSON.stringify(parsed.data.buttons ?? []);
+    await c.env.DB.prepare("INSERT INTO ad_posts (id, tenant_id, category_id, name, content, image_url, buttons, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)").bind(id, tenantId, categoryId, name, content, parsed.data.imageUrl, buttons, timestamp, timestamp).run();
+    const row = await c.env.DB.prepare('SELECT * FROM ad_posts WHERE id = ? AND tenant_id = ? LIMIT 1').bind(id, tenantId).first<Record<string, unknown>>();
+    return c.json({ data: row ? mapAdPost(row) : null }, 201);
+  });
+
+  app.patch(`${prefix}/categories/:categoryId/ads/:adId`, async (c) => {
+    const categoryId = c.req.param('categoryId'); const adId = c.req.param('adId'); const tenantId = c.get('tenantId');
+    const existing = await c.env.DB.prepare('SELECT id FROM ad_posts WHERE id = ? AND category_id = ? AND tenant_id = ? LIMIT 1').bind(adId, categoryId, tenantId).first();
+    if (!existing) return c.json({ error: 'not_found', message: '广告帖不存在或无权访问' }, 404);
+    const parsed = adPostSchema.partial().safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '广告帖字段格式不正确', details: parsed.error.flatten() }, 400);
+    const updates: string[] = []; const values: unknown[] = [];
+    if (parsed.data.content !== undefined) { updates.push('content = ?'); values.push(parsed.data.content); }
+    if (parsed.data.imageUrl !== undefined) { updates.push('image_url = ?'); values.push(parsed.data.imageUrl); }
+    if (parsed.data.buttons !== undefined) { updates.push('buttons = ?'); values.push(JSON.stringify(parsed.data.buttons)); }
+    if (parsed.data.status !== undefined) { updates.push('status = ?'); values.push(parsed.data.status); }
+    if (parsed.data.name !== undefined || parsed.data.content !== undefined) {
+      const current = await c.env.DB.prepare('SELECT name, content FROM ad_posts WHERE id = ? AND tenant_id = ? LIMIT 1').bind(adId, tenantId).first<{ name: string; content: string }>();
+      updates.push('name = ?');
+      values.push(adNameFromContent(parsed.data.content ?? current?.content ?? '', parsed.data.name ?? current?.name));
+    }
+    if (!updates.length) return c.json({ error: 'invalid_request', message: '没有要更新的字段' }, 400);
+    updates.push('updated_at = ?');
+    values.push(now(), adId, tenantId);
+    await c.env.DB.prepare(`UPDATE ad_posts SET ${updates.join(', ')} WHERE id = ? AND tenant_id = ?`).bind(...values).run();
+    const row = await c.env.DB.prepare('SELECT * FROM ad_posts WHERE id = ? AND tenant_id = ? LIMIT 1').bind(adId, tenantId).first<Record<string, unknown>>();
+    return c.json({ data: row ? mapAdPost(row) : null });
+  });
+
+  app.delete(`${prefix}/categories/:categoryId/ads/:adId`, async (c) => {
+    const categoryId = c.req.param('categoryId'); const adId = c.req.param('adId'); const tenantId = c.get('tenantId');
+    const result = await c.env.DB.prepare('DELETE FROM ad_posts WHERE id = ? AND category_id = ? AND tenant_id = ?').bind(adId, categoryId, tenantId).run();
+    return result.meta.changes ? c.json({ ok: true, id: adId }) : c.json({ error: 'not_found', message: '广告帖不存在或无权访问' }, 404);
+  });
+
+  app.post(`${prefix}/categories/:categoryId/ads/:adId/publish`, async (c) => {
+    const categoryId = c.req.param('categoryId'); const adId = c.req.param('adId'); const tenantId = c.get('tenantId');
+    const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
+    if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
+    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告发布只属于二级分类' }, 409);
+    const result = await publishAdPost(c.env, tenantId, categoryId, adId);
+    const data = { sent: result.sent, failed: result.failed, truncated: result.truncated, publishedAt: result.publishedAt };
+    if (!result.ok) {
+      const status = result.error === '广告帖不存在或无权访问' ? 404 : 409;
+      const code = result.error === '广告帖不存在或无权访问' ? 'not_found' : result.error === '请先在一级分类添加带有效 Token 的机器人' ? 'bot_required' : result.error === '还没有启用中的频道，无法发布' ? 'channel_required' : 'publish_failed';
+      return c.json({ error: code, message: result.error, data }, status);
+    }
+    return c.json({ data });
+  });
+
   app.get(`${prefix}/categories/:categoryId/ai`, async (c) => {
     const categoryId = c.req.param('categoryId');
     const tenantId = c.get('tenantId');
@@ -1068,8 +1458,8 @@ function registerApi(prefix: string) {
       c.env.DB.prepare('SELECT * FROM ai_articles WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200').bind(categoryId, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare('SELECT * FROM ai_thumbnails WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200').bind(categoryId, tenantId).all<Record<string, unknown>>(),
     ]);
-    const pendingThumbs = (thumbnails.results ?? []).some((row) => row.status === 'QUEUED' || row.status === 'RUNNING');
-    if (pendingThumbs) c.executionCtx.waitUntil(recoverThumbnailJobs(c.env));
+    const pending = [...(titles.results ?? []), ...(articles.results ?? []), ...(thumbnails.results ?? [])].some((row) => row.status === 'QUEUED' || row.status === 'RUNNING');
+    if (pending) c.executionCtx.waitUntil(recoverProductionJobs(c.env));
     return c.json({ data: { titles: (titles.results ?? []).map(mapAiTitle), articles: (articles.results ?? []).map(mapAiArticle), thumbnails: (thumbnails.results ?? []).map(mapAiThumbnail) } });
   });
 
@@ -1084,19 +1474,18 @@ function registerApi(prefix: string) {
     const parsed = z.object({ topic: z.string().trim().min(1).max(160), count: z.number().int().min(1).max(20), instruction: z.string().trim().max(500).optional() }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请输入主题并设置 1-20 个标题', details: parsed.error.flatten() }, 400);
     const { topic, count, instruction } = parsed.data; const timestamp = now(); const statements: D1PreparedStatement[] = [];
-    let aiTitles: string[] | null;
-    try { aiTitles = await generateTitleList(c.env, ctx, topic, count, instruction); }
-    catch (error) { await writeGenerationLog(c.env.DB, tenantId, categoryId, 'TITLE', 'FAILED', topic, error instanceof Error ? error.message : '标题生成失败'); throw error; }
     const titles: Array<Record<string, unknown>> = [];
+    const titleIds: string[] = [];
     for (let index = 0; index < count; index += 1) {
       const id = newId('title');
-      const title = aiTitles?.[index] ?? `${topic}：${['趋势变化', '实战方法', '关键数据', '避坑指南', '最新观察'][index % 5]}${index + 1}`;
-      statements.push(c.env.DB.prepare('INSERT INTO ai_titles (id, tenant_id, category_id, topic, title, instruction, status, created_at) VALUES (?, ?, ?, ?, ?, ?, \'COMPLETED\', ?)').bind(id, tenantId, categoryId, topic, title, instruction ?? null, timestamp));
-      titles.push({ id, category_id: categoryId, topic, title, status: 'COMPLETED', created_at: timestamp });
+      const title = `排队中 · ${topic}`;
+      statements.push(c.env.DB.prepare("INSERT INTO ai_titles (id, tenant_id, category_id, topic, title, instruction, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)").bind(id, tenantId, categoryId, topic, title, instruction ?? null, timestamp, timestamp));
+      titles.push({ id, category_id: categoryId, topic, title, status: 'QUEUED', created_at: timestamp });
+      titleIds.push(id);
     }
     await c.env.DB.batch(statements);
-    await writeGenerationLog(c.env.DB, tenantId, categoryId, 'TITLE', 'SUCCESS', topic, `成功生成 ${titles.length} 个标题`);
-    return c.json({ data: titles.map(mapAiTitle) }, 201);
+    await enqueueProductionJobs(c.env, c.executionCtx, [{ type: 'titles', tenantId, categoryId, titleIds }]);
+    return c.json({ data: titles.map(mapAiTitle), queued: titles.length }, 202);
   });
 
   app.post(`${prefix}/categories/:categoryId/ai/articles`, async (c) => {
@@ -1109,23 +1498,42 @@ function registerApi(prefix: string) {
     const ids = [...new Set(parsed.data.titleIds)]; const placeholders = ids.map(() => '?').join(',');
     const result = await c.env.DB.prepare(`SELECT * FROM ai_titles WHERE id IN (${placeholders}) AND category_id = ? AND tenant_id = ?`).bind(...ids, categoryId, tenantId).all<Record<string, unknown>>();
     if ((result.results ?? []).length !== ids.length) return c.json({ error: 'category_boundary_violation', message: '标题不存在或不属于当前分类' }, 409);
-    const existing = await c.env.DB.prepare(`SELECT title_id FROM ai_articles WHERE title_id IN (${placeholders}) AND tenant_id = ? AND status = 'COMPLETED'`).bind(...ids, tenantId).all<{ title_id: string }>();
-    const usedTitleIds = new Set((existing.results ?? []).map((row) => row.title_id));
-    const pendingTitles = (result.results ?? []).filter((row) => !usedTitleIds.has(String(row.id)));
-    if (!pendingTitles.length) return c.json({ data: [] });
-    const timestamp = now(); const statements: D1PreparedStatement[] = []; const articles: Array<Record<string, unknown>> = [];
-    const ctx = await loadPromptContext(c.env.DB, categoryId, tenantId);
-    if (!ctx) return c.json({ error: 'secondary_category_required', message: '内容生产只属于二级分类' }, 409);
-    for (const titleRow of pendingTitles) {
-      const id = newId('article'); const title = String(titleRow.title); let content: string;
-      const override = typeof titleRow.instruction === 'string' && titleRow.instruction.trim() ? titleRow.instruction.trim() : undefined;
-      try { content = await generateArticleBody(c.env, ctx, title, String(titleRow.topic), override); await writeGenerationLog(c.env.DB, tenantId, categoryId, 'ARTICLE', 'SUCCESS', title, '文章生成成功'); }
-      catch (error) { await writeGenerationLog(c.env.DB, tenantId, categoryId, 'ARTICLE', 'FAILED', title, error instanceof Error ? error.message : '文章生成失败'); throw error; }
-      statements.push(c.env.DB.prepare('INSERT INTO ai_articles (id, tenant_id, category_id, title_id, title, content, status, created_at) VALUES (?, ?, ?, ?, ?, ?, \'COMPLETED\', ?)').bind(id, tenantId, categoryId, String(titleRow.id), title, content, timestamp));
-      articles.push({ id, category_id: categoryId, title_id: String(titleRow.id), title, content, status: 'COMPLETED', created_at: timestamp });
+    const readyTitles = (result.results ?? []).filter((row) => String(row.status) === 'COMPLETED');
+    if (!readyTitles.length) return c.json({ error: 'titles_not_ready', message: '请等待标题生成完成后再生成内容' }, 409);
+    const readyIds = readyTitles.map((row) => String(row.id));
+    const readyPlaceholders = readyIds.map(() => '?').join(',');
+    const existing = await c.env.DB.prepare(`SELECT id, title_id, status FROM ai_articles WHERE title_id IN (${readyPlaceholders}) AND tenant_id = ? ORDER BY created_at DESC`).bind(...readyIds, tenantId).all<{ id: string; title_id: string; status: string }>();
+    const latest = new Map<string, { id: string; status: string }>();
+    for (const row of existing.results ?? []) {
+      if (!latest.has(row.title_id)) latest.set(row.title_id, { id: row.id, status: row.status });
     }
-    await c.env.DB.batch(statements);
-    return c.json({ data: articles.map(mapAiArticle) }, 201);
+    const timestamp = now(); const statements: D1PreparedStatement[] = []; const articles: Array<Record<string, unknown>> = [];
+    const jobs: ArticleJob[] = [];
+    for (const titleRow of readyTitles) {
+      const titleId = String(titleRow.id);
+      const current = latest.get(titleId);
+      if (current?.status === 'COMPLETED' || current?.status === 'RUNNING') continue;
+      const title = String(titleRow.title);
+      if (current?.status === 'QUEUED') {
+        articles.push({ id: current.id, category_id: categoryId, title_id: titleId, title, content: '', status: 'QUEUED', created_at: timestamp });
+        jobs.push({ type: 'article', tenantId, articleId: current.id });
+        continue;
+      }
+      if (current?.status === 'FAILED') {
+        statements.push(c.env.DB.prepare("UPDATE ai_articles SET status = 'QUEUED', content = '', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(timestamp, current.id, tenantId));
+        articles.push({ id: current.id, category_id: categoryId, title_id: titleId, title, content: '', status: 'QUEUED', created_at: timestamp });
+        jobs.push({ type: 'article', tenantId, articleId: current.id });
+        continue;
+      }
+      const id = newId('article');
+      statements.push(c.env.DB.prepare("INSERT INTO ai_articles (id, tenant_id, category_id, title_id, title, content, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 'QUEUED', ?, ?)").bind(id, tenantId, categoryId, titleId, title, timestamp, timestamp));
+      articles.push({ id, category_id: categoryId, title_id: titleId, title, content: '', status: 'QUEUED', created_at: timestamp });
+      jobs.push({ type: 'article', tenantId, articleId: id });
+    }
+    if (statements.length) await c.env.DB.batch(statements);
+    await enqueueProductionJobs(c.env, c.executionCtx, jobs);
+    if (!jobs.length) return c.json({ data: [], message: '没有需要生成的内容' });
+    return c.json({ data: articles.map(mapAiArticle), queued: jobs.length }, 202);
   });
 
   app.post(`${prefix}/categories/:categoryId/ai/thumbnails`, async (c) => {
@@ -1136,8 +1544,8 @@ function registerApi(prefix: string) {
     const parsed = z.object({ articleIds: z.array(z.string().min(1)).min(1).max(20) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择至少一篇内容', details: parsed.error.flatten() }, 400);
     const ids = [...new Set(parsed.data.articleIds)]; const placeholders = ids.map(() => '?').join(',');
-    const result = await c.env.DB.prepare(`SELECT * FROM ai_articles WHERE id IN (${placeholders}) AND category_id = ? AND tenant_id = ?`).bind(...ids, categoryId, tenantId).all<Record<string, unknown>>();
-    if ((result.results ?? []).length !== ids.length) return c.json({ error: 'category_boundary_violation', message: '内容不存在或不属于当前分类' }, 409);
+    const result = await c.env.DB.prepare(`SELECT * FROM ai_articles WHERE id IN (${placeholders}) AND category_id = ? AND tenant_id = ? AND status = 'COMPLETED'`).bind(...ids, categoryId, tenantId).all<Record<string, unknown>>();
+    if ((result.results ?? []).length !== ids.length) return c.json({ error: 'category_boundary_violation', message: '内容不存在、未完成或不属于当前分类' }, 409);
     await getAiSettings(c.env);
     const existing = await c.env.DB.prepare(`SELECT id, article_id, status FROM ai_thumbnails WHERE article_id IN (${placeholders}) AND tenant_id = ? ORDER BY created_at DESC`).bind(...ids, tenantId).all<{ id: string; article_id: string; status: string }>();
     const latest = new Map<string, { id: string; status: string }>();
@@ -1151,16 +1559,11 @@ function registerApi(prefix: string) {
     for (const articleRow of result.results ?? []) {
       const articleId = String(articleRow.id);
       const current = latest.get(articleId);
-      if (current?.status === 'COMPLETED' || current?.status === 'RUNNING') continue;
+      if (current?.status === 'COMPLETED') continue;
       const articleTitle = String(articleRow.title);
       const prompt = `为文章《${articleTitle}》生成 Telegram 频道封面缩略图`;
-      if (current?.status === 'QUEUED') {
-        thumbnails.push({ id: current.id, category_id: categoryId, article_id: articleId, article_title: articleTitle, prompt, asset_url: '', status: 'QUEUED', created_at: timestamp });
-        jobs.push({ type: 'thumbnail', tenantId, thumbnailId: current.id });
-        continue;
-      }
-      if (current?.status === 'FAILED') {
-        statements.push(c.env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', prompt = ?, asset_url = '', updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(prompt, timestamp, current.id, tenantId));
+      if (current && (current.status === 'QUEUED' || current.status === 'RUNNING' || current.status === 'FAILED')) {
+        statements.push(c.env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', prompt = ?, asset_url = '', updated_at = ? WHERE id = ? AND tenant_id = ?").bind(prompt, timestamp, current.id, tenantId));
         thumbnails.push({ id: current.id, category_id: categoryId, article_id: articleId, article_title: articleTitle, prompt, asset_url: '', status: 'QUEUED', created_at: timestamp });
         jobs.push({ type: 'thumbnail', tenantId, thumbnailId: current.id });
         continue;
@@ -1171,8 +1574,8 @@ function registerApi(prefix: string) {
       jobs.push({ type: 'thumbnail', tenantId, thumbnailId: id });
     }
     if (statements.length) await c.env.DB.batch(statements);
-    await enqueueThumbnailJobs(c.env, c.executionCtx, jobs);
-    c.executionCtx.waitUntil(recoverThumbnailJobs(c.env));
+    await enqueueProductionJobs(c.env, c.executionCtx, jobs);
+    c.executionCtx.waitUntil(recoverProductionJobs(c.env));
     if (!jobs.length) return c.json({ data: [], message: '没有需要生成的配图' });
     return c.json({ data: thumbnails.map(mapAiThumbnail) }, 202);
   });
@@ -1341,9 +1744,10 @@ export default {
   fetch: app.fetch,
   scheduled: async (_controller: ScheduledController, env: Env) => {
     if (env.CACHE) await env.CACHE.put('last-cron', new Date().toISOString(), { expirationTtl: 3600 });
-    await recoverThumbnailJobs(env);
+    await recoverProductionJobs(env);
     await drainDuePublishes(env);
+    await drainDueAdPublishes(env);
   },
-  queue: handleThumbnailQueue,
+  queue: handleProductionQueue,
 };
 export { app };

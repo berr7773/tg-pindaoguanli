@@ -31,17 +31,31 @@ export function resourceTitle(resource: ResourceRecord, type: ResourceType) {
   return resource.name;
 }
 
+export function previewTemplateButtons(template: ButtonTemplate) {
+  return [...template.buttons]
+    .sort((left, right) => (left.sortOrder ?? 0) - (right.sortOrder ?? 0))
+    .filter((button, index) => {
+      const label = button.label?.trim() ?? '';
+      if (!label) return false;
+      if (/^\d+$/.test(label) && Number(label) === (button.sortOrder ?? index)) return false;
+      return true;
+    });
+}
+
 export function resourceSummary(resource: ResourceRecord, type: ResourceType) {
   if (type === 'bots') {
     const item = resource as Bot;
-    return item.username ? `@${item.username.replace(/^@/, '')}` : item.tokenHint ?? '未验证';
+    if (item.username) return `@${item.username.replace(/^@/, '')}`;
+    if (item.tokenHint) return 'Token 已保存';
+    return '未验证';
   }
   if (type === 'channels') {
     const item = resource as Channel;
     return item.username ? `@${item.username.replace(/^@/, '')}` : item.chatId;
   }
   const item = resource as ButtonTemplate;
-  const bits = [item.description || `${item.buttons.length} 个按钮`];
+  const bits = [`${previewTemplateButtons(item).length} 个按钮`];
+  if (item.description) bits.unshift(item.description);
   if (item.silent) bits.push('静默发送');
   return bits.join(' · ');
 }

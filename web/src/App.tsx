@@ -43,7 +43,7 @@ import {
   UserAddOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import { createUser, clearGenerationLogs, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAuthStatus, getCategories, getCurrentUser, getGenerationLogs, getUiSettings, getUsers, login, logout, publishComposedPost, saveAiSettings, saveCategory, saveResource, saveUiSettings, setTenantId, setupAdmin, updateUser } from './api';
+import { createUser, clearGenerationLogs, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAuthStatus, getCategories, getCurrentUser, getGenerationLogs, getUiSettings, getUsers, login, logout, publishAdPost, publishComposedPost, saveAiSettings, saveCategory, saveResource, saveUiSettings, setTenantId, setupAdmin, updateUser } from './api';
 import BrandLogo from './components/BrandLogo';
 import CategoryTreeNav from './components/CategoryTreeNav';
 import { CategoryOverview, PrimaryCategoryWorkspace, SecondaryCategoryWorkspace } from './components/CategoryWorkspaces';
@@ -433,7 +433,9 @@ export default function App() {
     }
     setPreviewPublishing(true);
     try {
-      const result = await publishComposedPost(previewPost.categoryId, previewPost.id);
+      const result = previewPost.kind === 'ad'
+        ? await publishAdPost(previewPost.categoryId, previewPost.id)
+        : await publishComposedPost(previewPost.categoryId, previewPost.id);
       setPreviewPost({ ...previewPost, publishedAt: result.publishedAt });
       setPostsTick((tick) => tick + 1);
       const described = describePublishResult(result);

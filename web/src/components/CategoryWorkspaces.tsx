@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, App, Avatar, Breadcrumb, Button, Card, Col, Empty, List, Pagination, Popconfirm, Row, Select, Space, Spin, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { BookOutlined, CheckCircleOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileSearchOutlined, PlusOutlined, SendOutlined, TeamOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { BookOutlined, CheckCircleOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileSearchOutlined, NotificationOutlined, PlusOutlined, SendOutlined, TeamOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { deleteComposedPost, describePublishResult, getAiWorkspace, getComposedPosts, publishComposedPost } from '../api';
-import type { AiWorkspace, Category, Channel, ComposedPost, PublishSchedule, ResourceType } from '../types';
+import type { AiWorkspace, Bot, ButtonTemplate, Category, Channel, ComposedPost, PublishSchedule, ResourceType } from '../types';
 import { contentFormatLabel } from '../contentPrompt';
+import AdPoolPanel from './AdPoolPanel';
 import AiProductionPanel from './AiProductionPanel';
-import { resourceList, resourceMeta, resourceTitle, statusTag } from './categoryDisplay';
+import { previewTemplateButtons, resourceList, resourceMeta, resourceSummary, statusTag } from './categoryDisplay';
+import { TelegramButtonGrid } from './TelegramButtonGrid';
 
 const { Text, Title } = Typography;
 
@@ -112,15 +114,69 @@ function groupedCategoryOptions(primaryCategories: Category[], childrenOf: (id: 
   }));
 }
 
-function ResourceTags({ category, type }: { category: Category; type: ResourceType }) {
+function ResourcePreview({
+  category,
+  type,
+  onEdit,
+}: {
+  category: Category;
+  type: ResourceType;
+  onEdit: (resourceId?: string) => void;
+}) {
   const meta = resourceMeta.find((item) => item.type === type)!;
   const resources = resourceList(category, type);
-  if (resources.length === 0) return <Text type="secondary">{meta.empty}</Text>;
+  if (resources.length === 0) {
+    return (
+      <button type="button" className="resource-empty" onClick={() => onEdit()}>
+        <span className="resource-empty-title">{meta.empty}</span>
+        <span>点击添加</span>
+      </button>
+    );
+  }
+
+  function activate(resourceId: string) {
+    onEdit(resourceId);
+  }
+
   return (
-    <div className="resource-chips wrap">
-      {resources.map((resource) => (
-        <Tag key={resource.id} color={meta.color}>{resourceTitle(resource, type)}</Tag>
-      ))}
+    <div className="resource-tiles">
+      {resources.map((resource) => {
+        const template = type === 'button-templates' ? resource as ButtonTemplate : null;
+        const buttons = template ? previewTemplateButtons(template) : [];
+        return (
+          <div
+            key={resource.id}
+            className={`resource-tile${template ? ' is-template' : ' is-bot'}`}
+            role="button"
+            tabIndex={0}
+            onClick={() => activate(resource.id)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                activate(resource.id);
+              }
+            }}
+          >
+            <div className="resource-tile-head">
+              <span className={`resource-tile-avatar ${type === 'bots' ? 'bot' : 'template'}`}>{meta.icon}</span>
+              <span className="resource-tile-copy">
+                <span className="resource-tile-name">{resource.name}</span>
+                <span className="resource-tile-meta">{resourceSummary(resource, type)}</span>
+              </span>
+              {statusTag(resource.status)}
+            </div>
+            {template ? (
+              buttons.length > 0 ? (
+                <div className="resource-template-preview">
+                  <TelegramButtonGrid buttons={buttons} interactive={false} />
+                </div>
+              ) : (
+                <span className="resource-tile-meta">还没有按钮</span>
+              )
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -201,11 +257,16 @@ export function PrimaryCategoryWorkspace({
         {resourceMeta.filter((meta) => meta.type !== 'channels').map((meta) => (
           <Col xs={24} md={12} key={meta.type}>
             <Card
-              className="workspace-panel"
-              title={<Space size={8}>{meta.icon}<span>{meta.label}</span></Space>}
-              extra={<Button type="link" icon={<EditOutlined />} onClick={() => onEditResource(category, meta.type)}>编辑</Button>}
+              className="workspace-panel resource-card"
+              title={<Space size={8}>{meta.icon}<span>{meta.label}</span><span className="resource-card-count">{resourceList(category, meta.type).length}</span></Space>}
+              extra={(
+                <Space size={4}>
+                  <Button type="link" size="small" icon={<PlusOutlined />} onClick={() => onEditResource(category, meta.type)}>新增</Button>
+                  <Button type="link" size="small" icon={<EditOutlined />} onClick={() => onEditResource(category, meta.type)}>管理</Button>
+                </Space>
+              )}
             >
-              <ResourceTags category={category} type={meta.type} />
+              <ResourcePreview category={category} type={meta.type} onEdit={(resourceId) => onEditResource(category, meta.type, resourceId)} />
             </Card>
           </Col>
         ))}
@@ -240,8 +301,8 @@ function landingView(workspace: AiWorkspace, channelCount: number): SecondaryVie
   const hasTitles = workspace.titles.length > 0;
   const hasArticles = workspace.articles.length > 0;
   const hasThumbs = workspace.thumbnails.some((item) => item.status === 'COMPLETED');
-  const hasPendingThumbs = workspace.thumbnails.some((item) => item.status === 'QUEUED' || item.status === 'RUNNING');
-  if (!hasTitles || !hasArticles || !hasThumbs || hasPendingThumbs) return 'produce';
+  const hasPending = [...workspace.titles, ...workspace.articles, ...workspace.thumbnails].some((item) => item.status === 'QUEUED' || item.status === 'RUNNING');
+  if (!hasTitles || !hasArticles || !hasThumbs || hasPending) return 'produce';
   return channelCount === 0 ? 'channels' : 'posts';
 }
 
@@ -282,6 +343,7 @@ export function SecondaryCategoryWorkspace({
   const [postPageSize, setPostPageSize] = useState(10);
   const [postTotal, setPostTotal] = useState(0);
   const [postSendStatus, setPostSendStatus] = useState<'pending' | 'sent'>('pending');
+  const [postLibraryTab, setPostLibraryTab] = useState<'pending' | 'sent' | 'ads'>('pending');
   const [postCounts, setPostCounts] = useState({ pending: 0, sent: 0 });
   const [postSchedule, setPostSchedule] = useState<PublishSchedule>();
   const [publishingId, setPublishingId] = useState<string>();
@@ -332,6 +394,7 @@ export function SecondaryCategoryWorkspace({
   useEffect(() => {
     if (view === 'posts') {
       setPostSendStatus('pending');
+      setPostLibraryTab('pending');
       void loadPosts(1, postPageSizeRef.current, false, 'pending');
     }
   }, [view, category.id]);
@@ -353,6 +416,7 @@ export function SecondaryCategoryWorkspace({
   }
 
   function switchPostStatus(next: 'pending' | 'sent') {
+    setPostLibraryTab(next);
     setPostSendStatus(next);
     void loadPosts(1, postPageSizeRef.current, false, next);
   }
@@ -487,18 +551,29 @@ export function SecondaryCategoryWorkspace({
           </div>
           {view !== 'produce' && (
             <div className="workspace-delivery">
-              <div className="publish-summary">将发到 {category.channels.length} 个频道 · 使用一级「{parent.name}」的按钮模板{view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}</div>
+              <div className="publish-summary">
+                {view === 'posts' && postLibraryTab === 'ads'
+                  ? `广告帖发到本分类 ${category.channels.length} 个频道，使用每条广告自己的按钮。`
+                  : `将发到 ${category.channels.length} 个频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
+              </div>
               <Card className="workspace-panel workspace-main-panel workspace-delivery-panel" bordered={false}>
                 {view === 'posts' && (
                   <>
-                    <div className="posts-status-tabs" role="tablist" aria-label="发送状态">
-                      <button type="button" role="tab" aria-selected={postSendStatus === 'pending'} className={postSendStatus === 'pending' ? 'active' : ''} onClick={() => switchPostStatus('pending')}>
+                    <div className="posts-status-tabs" role="tablist" aria-label="帖子库">
+                      <button type="button" role="tab" aria-selected={postLibraryTab === 'pending'} className={postLibraryTab === 'pending' ? 'active' : ''} onClick={() => switchPostStatus('pending')}>
                         <ClockCircleOutlined />待发送<span className="posts-status-count">{postCounts.pending}</span>
                       </button>
-                      <button type="button" role="tab" aria-selected={postSendStatus === 'sent'} className={postSendStatus === 'sent' ? 'active' : ''} onClick={() => switchPostStatus('sent')}>
+                      <button type="button" role="tab" aria-selected={postLibraryTab === 'sent'} className={postLibraryTab === 'sent' ? 'active' : ''} onClick={() => switchPostStatus('sent')}>
                         <CheckCircleOutlined />已发送<span className="posts-status-count">{postCounts.sent}</span>
                       </button>
+                      <button type="button" role="tab" aria-selected={postLibraryTab === 'ads'} className={postLibraryTab === 'ads' ? 'active' : ''} onClick={() => setPostLibraryTab('ads')}>
+                        <NotificationOutlined />广告池
+                      </button>
                     </div>
+                    {postLibraryTab === 'ads' ? (
+                      <AdPoolPanel category={category} onPreview={onPreviewPost} refreshToken={postsTick} />
+                    ) : (
+                    <>
                     {hasPosts && category.channels.length === 0 && (
                       <Alert type="warning" showIcon className="workspace-alert" message="已有帖子，但还没有绑定频道，无法发布。" action={<Button size="small" onClick={() => setView('channels')}>去频道页绑定</Button>} />
                     )}
@@ -532,6 +607,8 @@ export function SecondaryCategoryWorkspace({
                       )}
                     />
                     {postTotal > 0 && <Pagination style={{ marginTop: 16, textAlign: 'right' }} current={postPage} pageSize={postPageSize} total={postTotal} showSizeChanger pageSizeOptions={[10, 20, 50]} showTotal={(total) => `共 ${total} 篇`} onChange={(page, pageSize) => void loadPosts(page, pageSize)} />}
+                    </>
+                    )}
                   </>
                 )}
                 {view === 'channels' && (

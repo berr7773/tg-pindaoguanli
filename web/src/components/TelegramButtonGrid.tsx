@@ -10,14 +10,14 @@ export function chunkTelegramButtons<T>(items: T[], size = 2): T[][] {
   return rows;
 }
 
-export function TelegramButtonGrid({ buttons, size = 'small' }: { buttons: TelegramButton[]; size?: 'small' | 'middle' }) {
+export function TelegramButtonGrid({ buttons, size = 'small', interactive = true }: { buttons: TelegramButton[]; size?: 'small' | 'middle'; interactive?: boolean }) {
   const rows = chunkTelegramButtons(buttons.filter((button) => button.label?.trim()));
   if (!rows.length) return null;
   return (
     <div className="tg-button-grid">
       {rows.map((row, rowIndex) => (
-        <div className={row.length === 1 ? 'tg-button-row tg-button-row-single' : 'tg-button-row'} key={rowIndex}>
-          {row.map((button, index) => (
+        <div className="tg-button-row" style={{ gridTemplateColumns: `repeat(${row.length}, minmax(0, 1fr))` }} key={rowIndex}>
+          {row.map((button, index) => interactive ? (
             <Button
               key={`${button.url ?? button.label}-${index}`}
               href={button.url && /^https?:\/\//i.test(button.url) ? button.url : undefined}
@@ -29,6 +29,8 @@ export function TelegramButtonGrid({ buttons, size = 'small' }: { buttons: Teleg
             >
               {button.label}
             </Button>
+          ) : (
+            <span className="tg-button-static" key={`${button.url ?? button.label}-${index}`}>{button.label}</span>
           ))}
         </div>
       ))}

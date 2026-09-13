@@ -23,12 +23,14 @@ queue = "tg-category-delivery"
 
 [[queues.consumers]]
 queue = "tg-category-delivery"
-max_batch_size = 2
+max_batch_size = 1
 max_batch_timeout = 1
-max_retries = 2
+max_retries = 8
+max_concurrency = 3
+retry_delay = 20
 
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/2 * * * *"]
 
 [env.production]
 name = "tg-guanlipindao"
@@ -64,9 +66,11 @@ queue = "tg-guanlipindao-dispatch-production"
 
 [[env.production.queues.consumers]]
 queue = "tg-guanlipindao-dispatch-production"
-max_batch_size = 2
+max_batch_size = 1
 max_batch_timeout = 1
-max_retries = 2
+max_retries = 8
+max_concurrency = 3
+retry_delay = 20
 
 [env.production.triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/2 * * * *"]

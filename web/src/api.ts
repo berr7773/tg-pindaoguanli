@@ -1,4 +1,4 @@
-import type { AiArticle, AiSettings, AiThumbnail, AiTitle, AiWorkspace, Category, ComposedPost, CurrentUser, GenerationLog, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
+import type { AdPoolSettings, AdPost, AiArticle, AiSettings, AiThumbnail, AiTitle, AiWorkspace, Category, ComposedPost, CurrentUser, GenerationLog, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
 
 let activeTenantId = localStorage.getItem('tg-active-tenant') || 'default';
 const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -120,6 +120,34 @@ export async function deleteComposedPost(categoryId: string, postId: string): Pr
 
 export async function publishComposedPost(categoryId: string, postId: string): Promise<PublishResult> {
   const payload = await request<{ data: PublishResult }>(`/api/categories/${encodeURIComponent(categoryId)}/posts/${encodeURIComponent(postId)}/publish`, { method: 'POST' });
+  return payload.data;
+}
+
+export async function getAdPool(categoryId: string): Promise<{ data: AdPost[]; pool: AdPoolSettings; channels: ComposedPost['channels'] }> {
+  return request(`/api/categories/${encodeURIComponent(categoryId)}/ads`);
+}
+
+export async function saveAdPool(categoryId: string, input: { enabled?: boolean; intervalDays?: number }): Promise<AdPoolSettings> {
+  const payload = await request<{ data: AdPoolSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-pool`, { method: 'PATCH', body: JSON.stringify(input) });
+  return payload.data;
+}
+
+export async function createAdPost(categoryId: string, input: { name?: string; content: string; imageUrl: string; buttons: Array<{ label: string; url: string }> }): Promise<AdPost> {
+  const payload = await request<{ data: AdPost }>(`/api/categories/${encodeURIComponent(categoryId)}/ads`, { method: 'POST', body: JSON.stringify(input) });
+  return payload.data;
+}
+
+export async function updateAdPost(categoryId: string, adId: string, input: { name?: string; content?: string; imageUrl?: string; buttons?: Array<{ label: string; url: string }>; status?: 'ACTIVE' | 'INACTIVE' }): Promise<AdPost> {
+  const payload = await request<{ data: AdPost }>(`/api/categories/${encodeURIComponent(categoryId)}/ads/${encodeURIComponent(adId)}`, { method: 'PATCH', body: JSON.stringify(input) });
+  return payload.data;
+}
+
+export async function deleteAdPost(categoryId: string, adId: string): Promise<void> {
+  await request(`/api/categories/${encodeURIComponent(categoryId)}/ads/${encodeURIComponent(adId)}`, { method: 'DELETE' });
+}
+
+export async function publishAdPost(categoryId: string, adId: string): Promise<PublishResult> {
+  const payload = await request<{ data: PublishResult }>(`/api/categories/${encodeURIComponent(categoryId)}/ads/${encodeURIComponent(adId)}/publish`, { method: 'POST' });
   return payload.data;
 }
 
