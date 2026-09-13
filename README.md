@@ -4,10 +4,10 @@ Telegram 频道运营后台。按**两级分类**管机器人、按钮、频道�
 
 ## 生产部署（GitHub → Cloudflare）
 
-代码仓库：[berr7773/tg-pindaoguanli](https://github.com/berr7773/tg-pindaoguanli)。Worker 名：**`tg-guanlipindao`**。页面和 `/api` 同一个站点。推送 `main` 后 GitHub Actions 会迁移 D1 并部署。
+代码仓库：[berr7773/tg-pindaoguanli](https://github.com/berr7773/tg-pindaoguanli)。Worker 名：**`tg-guanlipindao`**。线上地址：https://tg-guanlipindao.cloudzhanqun.workers.dev 。页面和 `/api` 同一个站点。推送 `main` 后 GitHub Actions 会迁移 D1 并部署。
 
 1. 仓库密钥 `CLOUDFLARE_API_TOKEN`：Cloudflare 控制台 → [API Tokens](https://dash.cloudflare.com/profile/api-tokens) → 用 **Edit Cloudflare Workers** 模板创建（需含 Workers、D1、R2、Queues）。
-2. 第一次打开 `https://tg-guanlipindao.<你的子域>.workers.dev`，初始化总控，再到系统设置填阿里云 Key。
+2. 第一次打开线上地址，初始化总控，再到系统设置填阿里云 Key。
 
 本地不要用 `--env production`。日常：`npm run dev:web` + `npm run dev:worker`。
 
