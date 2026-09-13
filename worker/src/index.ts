@@ -17,7 +17,7 @@ type ResourceType = 'bots' | 'buttons' | 'channels' | 'button-templates';
 
 const sessionCookie = 'tg_session';
 const sessionMaxAge = 60 * 60 * 24 * 7;
-const passwordIterations = 210_000;
+const passwordIterations = 100_000;
 
 const resourceTable: Record<ResourceType, string> = {
   bots: 'bots', buttons: 'buttons', channels: 'channels', 'button-templates': 'button_templates',

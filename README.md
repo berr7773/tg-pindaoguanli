@@ -66,7 +66,7 @@ npm run dev:web      # http://localhost:5173
 
 ## 鉴权与隔离
 
-- 用户名/密码 → PBKDF2-SHA-256（21 万次）→ `HttpOnly` Cookie `tg_session`（7 天）。
+- 用户名/密码 → PBKDF2-SHA-256（10 万次，Cloudflare Workers 上限）→ `HttpOnly` Cookie `tg_session`（7 天）。
 - 普通用户只能访问自己的 `workspace_id`；伪造 `X-Tenant-Id` 会 `403 workspace_forbidden`。
 - 总控可切任意用户空间。删除用户是硬删除（账号、会话、分类、资源、AI 产物、R2 图）。
 - 业务表仍用内部字段 `tenant_id` 分区，产品上叫「用户数据空间」，不再做多租户控制台。`/api/tenants` 已停用（`410`）。

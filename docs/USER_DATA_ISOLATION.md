@@ -28,4 +28,4 @@
 
 ## 密码与会话
 
-密码用 PBKDF2-SHA-256、随机盐、210,000 次迭代。登录成功后发 `HttpOnly`、`SameSite=Lax` 的 `tg_session`；生产环境另加 `Secure`。Cookie 有效期 7 天。
+密码用 PBKDF2-SHA-256、随机盐、100,000 次迭代（Cloudflare Workers 线上上限）。登录成功后发 `HttpOnly`、`SameSite=Lax` 的 `tg_session`；生产环境另加 `Secure`。Cookie 有效期 7 天。
