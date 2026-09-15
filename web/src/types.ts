@@ -29,8 +29,27 @@ export interface Channel {
   name: string;
   username: string | null;
   chatId: string;
+  accountKey: string | null;
+  isCollected: boolean;
   status: ResourceStatus;
   updatedAt: string;
+}
+
+export interface ChannelAdminPermissions {
+  isAnonymous: boolean;
+  canPostMessages: boolean;
+  canEditMessages: boolean;
+  canDeleteMessages: boolean;
+  canChangeInfo: boolean;
+  canInviteUsers: boolean;
+  canRestrictMembers: boolean;
+  canManageVideoChats: boolean;
+  canPostStories: boolean;
+  canEditStories: boolean;
+  canDeleteStories: boolean;
+  canManageDirectMessages: boolean;
+  canSendWelcomeMessages: boolean;
+  canPromoteMembers: boolean;
 }
 
 export interface ButtonTemplate {
@@ -103,34 +122,39 @@ export interface AiSettings {
 
 export type AiStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
 
-export interface AiTitle {
+export interface AiJobState {
+  status: AiStatus;
+  attemptCount: number;
+  errorMessage: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface AiTitle extends AiJobState {
   id: string;
   categoryId: string;
   title: string;
   topic: string;
-  status: AiStatus;
-  createdAt: string;
 }
 
-export interface AiArticle {
+export interface AiArticle extends AiJobState {
   id: string;
   categoryId: string;
   titleId: string;
   title: string;
   content: string;
-  status: AiStatus;
-  createdAt: string;
 }
 
-export interface AiThumbnail {
+export interface AiThumbnail extends AiJobState {
   id: string;
   categoryId: string;
   articleId: string;
   articleTitle: string;
   prompt: string;
   assetUrl: string;
-  status: AiStatus;
-  createdAt: string;
+  providerStatus: string | null;
 }
 
 export interface AiWorkspace {

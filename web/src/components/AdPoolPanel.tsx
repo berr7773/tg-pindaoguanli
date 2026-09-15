@@ -34,7 +34,7 @@ function poolSummary(pool: AdPoolSettings) {
   if (!pool.enabled) return '广告池自动推送已关闭，只手动发布。';
   const last = pool.lastPublishedAt ? new Date(pool.lastPublishedAt).toLocaleString() : '尚未推送';
   const next = pool.nextEligibleAt ? new Date(pool.nextEligibleAt).toLocaleString() : '现在';
-  return `每 ${pool.intervalDays} 天向本分类全部启用频道推送一条启用中的广告 · 上次 ${last} · 下一次最早 ${next}`;
+  return `每 ${pool.intervalDays} 天向本分类已收录且启用的频道推送一条启用中的广告 · 上次 ${last} · 下一次最早 ${next}`;
 }
 
 export default function AdPoolPanel({
@@ -74,7 +74,7 @@ export default function AdPoolPanel({
 
   useEffect(() => {
     void load();
-  }, [category.id, refreshToken]);
+  }, [category.id, category.channels, refreshToken]);
 
   async function changePool(input: { enabled?: boolean; intervalDays?: number }) {
     setSavingPool(true);
@@ -134,7 +134,7 @@ export default function AdPoolPanel({
 
   async function publish(post: AdPost) {
     if (!channels.length) {
-      message.warning('还没有绑定频道，无法发布');
+      message.warning('还没有已收录且启用的频道，无法推送广告');
       return;
     }
     setPublishingId(post.id);
@@ -188,8 +188,8 @@ export default function AdPoolPanel({
           <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor()}>新增广告帖</Button>
         </Space>
       </div>
-      {pool.enabled && category.channels.length === 0 && (
-        <Alert type="warning" showIcon className="workspace-alert" message="已开启自动推送，但还没有绑定频道。" />
+      {pool.enabled && !loading && channels.length === 0 && (
+        <Alert type="warning" showIcon className="workspace-alert" message="已开启自动推送，但还没有已收录且启用的频道。" />
       )}
       <List
         loading={loading}
@@ -200,7 +200,7 @@ export default function AdPoolPanel({
             <Button type="link" onClick={() => void toggleStatus(post)}>{post.status === 'ACTIVE' ? '停用' : '启用'}</Button>
             {channels.length === 0
               ? <Button type="link" icon={<SendOutlined />} onClick={() => void publish(post)}>立即推送</Button>
-              : <Popconfirm title="推送到本分类全部启用频道？" description={`将发到 ${channels.length} 个频道。`} okText="推送" cancelText="取消" onConfirm={() => void publish(post)}>
+              : <Popconfirm title="推送到本分类已收录频道？" description={`将发到 ${channels.length} 个已收录且启用的频道。`} okText="推送" cancelText="取消" onConfirm={() => void publish(post)}>
                 <Button type="link" icon={<SendOutlined />} loading={publishingId === post.id}>立即推送</Button>
               </Popconfirm>}
             <Button type="link" icon={<EditOutlined />} onClick={() => openEditor(post)}>编辑</Button>

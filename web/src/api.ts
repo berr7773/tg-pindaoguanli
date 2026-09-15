@@ -1,4 +1,4 @@
-import type { AdPoolSettings, AdPost, AiArticle, AiSettings, AiThumbnail, AiTitle, AiWorkspace, Category, ComposedPost, CurrentUser, GenerationLog, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
+import type { AdPoolSettings, AdPost, AiArticle, AiSettings, AiThumbnail, AiTitle, AiWorkspace, Category, ChannelAdminPermissions, ComposedPost, CurrentUser, GenerationLog, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
 
 let activeTenantId = localStorage.getItem('tg-active-tenant') || 'default';
 const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -90,8 +90,13 @@ export async function getAiWorkspace(categoryId: string): Promise<AiWorkspace> {
   return payload.data;
 }
 
-export async function generateTitles(categoryId: string, input: { topic: string; count: number; instruction?: string }): Promise<AiTitle[]> {
+export async function generateTitles(categoryId: string, input: { topic: string; count: number; instruction?: string; fullPipeline?: boolean }): Promise<AiTitle[]> {
   const payload = await request<{ data: AiTitle[] }>(`/api/categories/${encodeURIComponent(categoryId)}/ai/titles`, { method: 'POST', body: JSON.stringify(input) });
+  return payload.data;
+}
+
+export async function retryAiTitle(categoryId: string, titleId: string): Promise<AiTitle> {
+  const payload = await request<{ data: AiTitle }>(`/api/categories/${encodeURIComponent(categoryId)}/ai/titles/${encodeURIComponent(titleId)}/retry`, { method: 'POST' });
   return payload.data;
 }
 
@@ -194,4 +199,11 @@ export async function saveResource<T extends ResourceRecord>(
 
 export async function deleteResource(categoryId: string, type: ResourceType, id: string): Promise<void> {
   await request(`/api/categories/${encodeURIComponent(categoryId)}/${type}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function promoteChannelAdmin(categoryId: string, channelId: string, userId: string, permissions: ChannelAdminPermissions): Promise<void> {
+  await request(`/api/categories/${encodeURIComponent(categoryId)}/channels/${encodeURIComponent(channelId)}/admins`, {
+    method: 'POST',
+    body: JSON.stringify({ userId, permissions }),
+  });
 }

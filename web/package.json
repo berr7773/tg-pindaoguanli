@@ -10,7 +10,6 @@
   },
   "dependencies": {
     "@ant-design/icons": "^6.0.0",
-    "@ant-design/pro-components": "^2.8.10",
     "antd": "^5.27.6",
     "@vitejs/plugin-react": "^4.4.1",
     "vite": "^6.3.5",

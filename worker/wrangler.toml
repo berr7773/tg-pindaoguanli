@@ -25,9 +25,12 @@ queue = "tg-category-delivery"
 queue = "tg-category-delivery"
 max_batch_size = 1
 max_batch_timeout = 1
-max_retries = 8
+max_retries = 0
 max_concurrency = 3
-retry_delay = 20
+
+[observability]
+enabled = true
+head_sampling_rate = 1
 
 [triggers]
 crons = ["*/2 * * * *"]
@@ -68,9 +71,12 @@ queue = "tg-guanlipindao-dispatch-production"
 queue = "tg-guanlipindao-dispatch-production"
 max_batch_size = 1
 max_batch_timeout = 1
-max_retries = 8
+max_retries = 0
 max_concurrency = 3
-retry_delay = 20
+
+[env.production.observability]
+enabled = true
+head_sampling_rate = 1
 
 [env.production.triggers]
 crons = ["*/2 * * * *"]

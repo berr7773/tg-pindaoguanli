@@ -51,7 +51,8 @@ export function resourceSummary(resource: ResourceRecord, type: ResourceType) {
   }
   if (type === 'channels') {
     const item = resource as Channel;
-    return item.username ? `@${item.username.replace(/^@/, '')}` : item.chatId;
+    const identity = item.username ? `@${item.username.replace(/^@/, '')}` : item.chatId;
+    return `${identity}${item.accountKey ? ` · 所属账号：${item.accountKey}` : ''} · ${item.isCollected ? '已收录' : '未收录'}`;
   }
   const item = resource as ButtonTemplate;
   const bits = [`${previewTemplateButtons(item).length} 个按钮`];

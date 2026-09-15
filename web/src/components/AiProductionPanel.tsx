@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { App, Button, Card, Col, Collapse, Empty, Form, Input, InputNumber, List, Pagination, Row, Space, Spin, Table, Tag, Typography } from 'antd';
+import { App, Button, Card, Col, Collapse, Empty, Form, Input, InputNumber, List, Pagination, Row, Space, Spin, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { BookOutlined, FileTextOutlined, FormOutlined, PictureOutlined, ReloadOutlined } from '@ant-design/icons';
-import { generateArticles, generateThumbnails, generateTitles, getAiWorkspace, getComposedPosts } from '../api';
+import { generateArticles, generateThumbnails, generateTitles, getAiWorkspace, getComposedPosts, retryAiTitle } from '../api';
 import { contentFormatLabel } from '../contentPrompt';
 import { TelegramButtonGrid } from './TelegramButtonGrid';
 import type { AiArticle, AiThumbnail, AiTitle, Category, ComposedPost } from '../types';
@@ -29,9 +29,9 @@ function isPendingAi(item: { status: string }) {
   return item.status === 'QUEUED' || item.status === 'RUNNING';
 }
 
-function aiStatusTag(status: string, doneLabel = '已完成') {
+function aiStatusTag(status: string, doneLabel = '已完成', errorMessage?: string | null) {
   if (status === 'COMPLETED') return <Tag color="success">{doneLabel}</Tag>;
-  if (status === 'FAILED') return <Tag color="error">失败</Tag>;
+  if (status === 'FAILED') return <Tooltip title={errorMessage || '生成失败'}><Tag color="error">失败</Tag></Tooltip>;
   if (status === 'QUEUED') return <Tag color="processing">排队中</Tag>;
   if (status === 'RUNNING') return <Tag color="processing">生成中</Tag>;
   return <Tag>{status}</Tag>;
@@ -40,7 +40,7 @@ function aiStatusTag(status: string, doneLabel = '已完成') {
 function thumbStatusTag(thumb?: AiThumbnail) {
   if (!thumb) return <Tag>待配图</Tag>;
   if (thumb.status === 'COMPLETED') return <Tag color="success">已配图</Tag>;
-  return aiStatusTag(thumb.status);
+  return aiStatusTag(thumb.status, '已配图', thumb.errorMessage);
 }
 
 export default function AiProductionPanel({ category, parent, onChanged, onThumbProgress, onGoToPosts }: Props) {
@@ -64,7 +64,6 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   const onThumbProgressRef = useRef(onThumbProgress);
   onThumbProgressRef.current = onThumbProgress;
   const pendingWatchRef = useRef(false);
-  const pipelineFollowRef = useRef<{ titleIds: string[]; articleIds?: string[]; phase: 'titles' | 'articles' | 'thumbs' } | null>(null);
   const pendingKindsRef = useRef({ titles: false, articles: false, thumbs: false });
   const stepRef = useRef(0);
   const archivedPageRef = useRef(1);
@@ -96,11 +95,11 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   const selectableArticleIds = useMemo(() => unusedArticles.filter((item) => {
     if (item.status !== 'COMPLETED') return false;
     const thumb = latestThumbByArticle.get(item.id);
-    return !thumb || thumb.status === 'FAILED' || thumb.status === 'QUEUED' || thumb.status === 'RUNNING';
+    return !thumb || thumb.status === 'FAILED';
   }).map((item) => item.id), [unusedArticles, latestThumbByArticle]);
   const retryableCount = useMemo(() => selectedArticleIds.filter((id) => {
     const thumb = latestThumbByArticle.get(id);
-    return thumb?.status === 'FAILED' || thumb?.status === 'QUEUED' || thumb?.status === 'RUNNING';
+    return thumb?.status === 'FAILED';
   }).length, [selectedArticleIds, latestThumbByArticle]);
   const unusedThumbs = useMemo(() => thumbnails.filter((item) => item.status !== 'COMPLETED'), [thumbnails]);
   const usedThumbs = useMemo(() => thumbnails.filter((item) => item.status === 'COMPLETED'), [thumbnails]);
@@ -155,7 +154,6 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
       const pendingThumbsNow = workspace.thumbnails.some(isPendingAi);
       pendingWatchRef.current = pendingTitlesNow || pendingArticlesNow || pendingThumbsNow;
       pendingKindsRef.current = { titles: pendingTitlesNow, articles: pendingArticlesNow, thumbs: pendingThumbsNow };
-      pipelineFollowRef.current = null;
       setStep(pendingThumbsNow ? 2 : pendingArticlesNow ? 1 : 0);
     }).catch((error) => {
       message.error(error instanceof Error ? error.message : 'AI 生产数据加载失败');
@@ -199,53 +197,6 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
         }
         pendingKindsRef.current = { titles: titlesPending, articles: articlesPending, thumbs: thumbsPending };
         pendingWatchRef.current = titlesPending || articlesPending || thumbsPending;
-        const follow = pipelineFollowRef.current;
-        if (follow?.phase === 'titles') {
-          const batch = workspace.titles.filter((item) => follow.titleIds.includes(item.id));
-          if (batch.some((item) => item.status === 'FAILED')) {
-            pipelineFollowRef.current = null;
-            message.warning('标题生成失败，一键流程已停止');
-          } else if (batch.length === follow.titleIds.length && batch.every((item) => item.status === 'COMPLETED')) {
-            pipelineFollowRef.current = { ...follow, phase: 'articles' };
-            void generateArticles(category.id, follow.titleIds).then((next) => {
-              if (!next.length) {
-                pipelineFollowRef.current = null;
-                return;
-              }
-              pendingKindsRef.current.articles = true;
-              pipelineFollowRef.current = { titleIds: follow.titleIds, articleIds: next.map((item) => item.id), phase: 'articles' };
-              setArticles((current) => [...next, ...current]);
-              message.success(`已加入后台队列 ${next.length} 个`);
-            }).catch((error) => {
-              pipelineFollowRef.current = null;
-              message.error(error instanceof Error ? error.message : '内容排队失败');
-            });
-          }
-        } else if (follow?.phase === 'articles' && follow.articleIds) {
-          const batch = workspace.articles.filter((item) => follow.articleIds!.includes(item.id));
-          if (batch.some((item) => item.status === 'FAILED')) {
-            pipelineFollowRef.current = null;
-            message.warning('内容生成失败，一键流程已停止');
-          } else if (batch.length === follow.articleIds.length && batch.every((item) => item.status === 'COMPLETED')) {
-            pipelineFollowRef.current = { ...follow, phase: 'thumbs' };
-            void generateThumbnails(category.id, follow.articleIds).then((next) => {
-              if (!next.length) {
-                pipelineFollowRef.current = null;
-                return;
-              }
-              pendingKindsRef.current.thumbs = true;
-              setThumbnails((current) => [...next, ...current]);
-              setSelectedArticleIds(follow.articleIds ?? []);
-              setStep(2);
-              message.success(`已加入后台队列 ${next.length} 个`);
-            }).catch((error) => {
-              pipelineFollowRef.current = null;
-              message.error(error instanceof Error ? error.message : '配图排队失败');
-            });
-          }
-        } else if (follow?.phase === 'thumbs' && !thumbsPending) {
-          pipelineFollowRef.current = null;
-        }
       }).catch(() => undefined);
     }, 2000);
     return () => {
@@ -278,8 +229,24 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
     }
   }
 
-  async function createArticles() {
-    const ids = selectedTitleIds.filter((id) => unusedTitles.some((item) => item.id === id));
+  async function retryTitle(titleId: string) {
+    setEnqueueing(true);
+    try {
+      const next = await retryAiTitle(category.id, titleId);
+      setTitles((current) => current.map((item) => item.id === titleId ? next : item));
+      pendingKindsRef.current.titles = true;
+      pendingWatchRef.current = true;
+      message.success('标题已重新加入队列');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '标题重试失败');
+    } finally {
+      setEnqueueing(false);
+      await load();
+    }
+  }
+
+  async function createArticles(titleIds?: string[]) {
+    const ids = (titleIds ?? selectedTitleIds).filter((id) => unusedTitles.some((item) => item.id === id));
     if (!ids.length) { message.warning('请先勾选未使用的标题'); return; }
     setEnqueueing(true);
     try {
@@ -330,12 +297,11 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
     const values = await form.validateFields();
     setEnqueueing(true);
     try {
-      const nextTitles = await generateTitles(category.id, values);
+      const nextTitles = await generateTitles(category.id, { ...values, fullPipeline: true });
       pendingKindsRef.current.titles = true;
       pendingWatchRef.current = true;
-      pipelineFollowRef.current = { titleIds: nextTitles.map((item) => item.id), phase: 'titles' };
       setTitles((current) => [...nextTitles, ...current]);
-      message.success(`已加入后台队列 ${nextTitles.length} 个`);
+      message.success(`已加入完整生产队列 ${nextTitles.length} 个，关闭页面也会继续`);
     } catch (error) {
       message.error(error instanceof Error ? error.message : '一键生成排队失败');
     } finally {
@@ -347,12 +313,13 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   const unusedTitleColumns: ColumnsType<AiTitle> = [
     { title: '标题', dataIndex: 'title', key: 'title', render: (value: string) => <Text strong>{value}</Text> },
     { title: '主题', dataIndex: 'topic', key: 'topic', width: 160, render: (value: string) => <Tag color="blue">{value}</Tag> },
-    { title: '状态', key: 'status', width: 110, render: (_, item) => {
-      if (item.status !== 'COMPLETED') return aiStatusTag(item.status);
+    { title: '状态', key: 'status', width: 180, render: (_, item) => {
+      if (item.status === 'FAILED') return <Space size={4}>{aiStatusTag(item.status, '已完成', item.errorMessage)}<Button type="link" size="small" loading={enqueueing} onClick={() => void retryTitle(item.id)}>重试标题</Button></Space>;
+      if (item.status !== 'COMPLETED') return aiStatusTag(item.status, '已完成', item.errorMessage);
       const article = latestArticleByTitle.get(item.id);
       if (!article) return <Tag>待写</Tag>;
-      if (article.status === 'FAILED') return <Tag color="error">内容失败</Tag>;
-      if (isPendingAi(article)) return aiStatusTag(article.status);
+      if (article.status === 'FAILED') return <Space size={4}>{aiStatusTag('FAILED', '已完成', article.errorMessage)}<Button type="link" size="small" loading={enqueueing} onClick={() => void createArticles([item.id])}>重试正文</Button></Space>;
+      if (isPendingAi(article)) return aiStatusTag(article.status, '已完成', article.errorMessage);
       return <Tag>待写</Tag>;
     } },
   ];
@@ -364,7 +331,13 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   const unusedContentColumns: ColumnsType<AiArticle> = [
     { title: '标题', dataIndex: 'title', key: 'title', width: 240, render: (value: string) => <Text strong>{value}</Text> },
     { title: '内容', dataIndex: 'content', key: 'content', render: (value: string, item) => item.status === 'COMPLETED' ? <Paragraph ellipsis={{ rows: 2 }} style={{ margin: 0, maxWidth: 520 }}>{value}</Paragraph> : <Text type="secondary">{item.status === 'FAILED' ? '生成失败' : '后台生成中'}</Text> },
-    { title: '状态', key: 'status', width: 100, render: (_, item) => item.status === 'COMPLETED' ? thumbStatusTag(latestThumbByArticle.get(item.id)) : aiStatusTag(item.status) },
+    { title: '状态', key: 'status', width: 180, render: (_, item) => {
+      if (item.status === 'FAILED') return aiStatusTag(item.status, '已完成', item.errorMessage);
+      if (item.status !== 'COMPLETED') return aiStatusTag(item.status, '已完成', item.errorMessage);
+      const thumb = latestThumbByArticle.get(item.id);
+      if (thumb?.status === 'FAILED') return <Space size={4}>{thumbStatusTag(thumb)}<Button type="link" size="small" loading={enqueueing} onClick={() => void createThumbnails([item.id])}>重试配图</Button></Space>;
+      return thumbStatusTag(thumb);
+    } },
   ];
   const usedContentColumns: ColumnsType<AiArticle> = [
     { title: '标题', dataIndex: 'title', key: 'title', width: 240, render: (value: string) => <Text type="secondary">{value}</Text> },
@@ -535,7 +508,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
                           <Space direction="vertical" size={4} style={{ width: '100%' }}>
                             {thumbStatusTag(item)}
                             <Text ellipsis>{item.articleTitle}</Text>
-                            {(item.status === 'FAILED' || item.status === 'QUEUED' || item.status === 'RUNNING') && (
+                            {item.status === 'FAILED' && (
                               <Button size="small" disabled={enqueueing} onClick={() => void createThumbnails([item.articleId])}>重试</Button>
                             )}
                           </Space>

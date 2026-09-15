@@ -216,6 +216,20 @@ body { margin: 0; min-width: 320px; background: #f6f7f9; }
 .workspace-delivery-panel { margin-top: 0; }
 .publish-summary { color: #8a94a6; font-size: 13px; margin-bottom: 16px; }
 .results-toolbar { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-bottom: 8px; }
+.channel-filter-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.channel-admin-permissions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  padding: 2px 0 8px;
+}
+.channel-admin-permissions .ant-checkbox-wrapper { min-width: 0; }
 .ai-production-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .workspace-panel { box-shadow: 0 3px 12px #1a2b4b08; }
 .category-workspace > .ant-row,
@@ -520,4 +534,5 @@ body { margin: 0; min-width: 320px; background: #f6f7f9; }
 .ai-used-block { margin-top: 18px; }
 .ai-used-block .ant-typography { display: block; margin-bottom: 8px; }
 .ai-used-block .ant-table { color: #8a94a6; }
-@media (max-width: 767px) { .app-sider { display: none; } .app-header { padding: 0 16px; } .header-user { display: none; } .tenant-select { min-width: 126px; } .app-content { padding: 20px 14px 36px; } .page-toolbar { align-items: flex-start; gap: 12px; } .page-toolbar .ant-btn { flex: 0 0 auto; } .workspace-mobile-switch { display: block; } .metric-row { margin-inline: -7px !important; } .workspace-card { margin-inline: -2px; } .table-heading { padding: 16px; } .ai-action-bar { align-items: flex-start; flex-direction: column; } .ai-flow { flex-wrap: wrap; gap: 8px; } .ai-flow-item, .ai-flow-item:first-child, .ai-flow-item:not(:first-child) { flex: 1 1 calc(50% - 8px); } .ai-flow-connector { display: none; } .ai-flow-hint { display: none; } }
+@media (max-width: 1100px) { .channel-filter-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); } .channel-filter-bar > .ant-btn { width: 100%; } }
+@media (max-width: 767px) { .app-sider { display: none; } .app-header { padding: 0 16px; } .header-user { display: none; } .tenant-select { min-width: 126px; } .app-content { padding: 20px 14px 36px; } .page-toolbar { align-items: flex-start; gap: 12px; } .page-toolbar .ant-btn { flex: 0 0 auto; } .workspace-mobile-switch { display: block; } .metric-row { margin-inline: -7px !important; } .workspace-card { margin-inline: -2px; } .table-heading { padding: 16px; } .channel-filter-bar, .channel-admin-permissions { grid-template-columns: 1fr; } .ai-action-bar { align-items: flex-start; flex-direction: column; } .ai-flow { flex-wrap: wrap; gap: 8px; } .ai-flow-item, .ai-flow-item:first-child, .ai-flow-item:not(:first-child) { flex: 1 1 calc(50% - 8px); } .ai-flow-connector { display: none; } .ai-flow-hint { display: none; } }

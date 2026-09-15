@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, App, Avatar, Breadcrumb, Button, Card, Col, Empty, List, Pagination, Popconfirm, Row, Select, Space, Spin, Table, Tag, Typography } from 'antd';
+import { Alert, App, Avatar, Breadcrumb, Button, Card, Checkbox, Col, Empty, Form, Input, List, Modal, Pagination, Popconfirm, Row, Select, Space, Spin, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { BookOutlined, CheckCircleOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileSearchOutlined, NotificationOutlined, PlusOutlined, SendOutlined, TeamOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import { deleteComposedPost, describePublishResult, getAiWorkspace, getComposedPosts, publishComposedPost } from '../api';
-import type { AiWorkspace, Bot, ButtonTemplate, Category, Channel, ComposedPost, PublishSchedule, ResourceType } from '../types';
+import { BookOutlined, CheckCircleOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileSearchOutlined, NotificationOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, SendOutlined, TeamOutlined, ThunderboltOutlined, UserAddOutlined } from '@ant-design/icons';
+import { deleteComposedPost, describePublishResult, getAiWorkspace, getComposedPosts, promoteChannelAdmin, publishComposedPost, saveResource } from '../api';
+import type { AiWorkspace, Bot, ButtonTemplate, Category, Channel, ChannelAdminPermissions, ComposedPost, PublishSchedule, ResourceStatus, ResourceType } from '../types';
 import { contentFormatLabel } from '../contentPrompt';
 import AdPoolPanel from './AdPoolPanel';
 import AiProductionPanel from './AiProductionPanel';
@@ -11,6 +11,42 @@ import { previewTemplateButtons, resourceList, resourceMeta, resourceSummary, st
 import { TelegramButtonGrid } from './TelegramButtonGrid';
 
 const { Text, Title } = Typography;
+
+type ChannelAdminFormValues = ChannelAdminPermissions & { userId: string };
+const channelAdminDefaults: ChannelAdminFormValues = {
+  userId: '',
+  isAnonymous: false,
+  canPostMessages: true,
+  canEditMessages: true,
+  canDeleteMessages: false,
+  canChangeInfo: false,
+  canInviteUsers: false,
+  canRestrictMembers: false,
+  canManageVideoChats: false,
+  canPostStories: false,
+  canEditStories: false,
+  canDeleteStories: false,
+  canManageDirectMessages: false,
+  canSendWelcomeMessages: false,
+  canPromoteMembers: false,
+};
+
+const channelAdminPermissionOptions: Array<{ key: keyof ChannelAdminPermissions; label: string }> = [
+  { key: 'canPostMessages', label: '发布消息' },
+  { key: 'canEditMessages', label: '编辑消息' },
+  { key: 'canDeleteMessages', label: '删除消息' },
+  { key: 'canChangeInfo', label: '更改频道信息' },
+  { key: 'canInviteUsers', label: '邀请用户' },
+  { key: 'canRestrictMembers', label: '封禁成员' },
+  { key: 'canManageVideoChats', label: '管理视频聊天' },
+  { key: 'canPostStories', label: '发布动态' },
+  { key: 'canEditStories', label: '编辑动态' },
+  { key: 'canDeleteStories', label: '删除动态' },
+  { key: 'canManageDirectMessages', label: '管理频道私信' },
+  { key: 'canSendWelcomeMessages', label: '发送欢迎消息' },
+  { key: 'canPromoteMembers', label: '添加其他管理员' },
+  { key: 'isAnonymous', label: '匿名管理员' },
+];
 
 type SharedProps = {
   category: Category;
@@ -61,7 +97,7 @@ export function CategoryOverview({
     {
       title: '',
       key: 'actions',
-      width: 210,
+      width: 320,
       render: (_, item) => (
         <Space onClick={(event) => event.stopPropagation()}>
           <Button type="link" size="small" onClick={() => onSelectCategory(item.id)}>进入</Button>
@@ -330,7 +366,7 @@ export function SecondaryCategoryWorkspace({
   parent: Category;
   childrenOf: (id: string) => Category[];
   onPreviewPost: (post: ComposedPost | null) => void;
-  onProductionChanged: () => void;
+  onProductionChanged: () => void | Promise<void>;
   postsTick?: number;
 }) {
   const { message } = App.useApp();
@@ -347,6 +383,12 @@ export function SecondaryCategoryWorkspace({
   const [postCounts, setPostCounts] = useState({ pending: 0, sent: 0 });
   const [postSchedule, setPostSchedule] = useState<PublishSchedule>();
   const [publishingId, setPublishingId] = useState<string>();
+  const [channelCollectionStatus, setChannelCollectionStatus] = useState<'collected' | 'uncollected'>('collected');
+  const [channelFilters, setChannelFilters] = useState<{ name: string; identity: string; accountKey: string; status: ResourceStatus | 'ALL' }>({ name: '', identity: '', accountKey: '', status: 'ALL' });
+  const [channelSavingId, setChannelSavingId] = useState<string>();
+  const [channelAdminTarget, setChannelAdminTarget] = useState<Channel>();
+  const [channelAdminSaving, setChannelAdminSaving] = useState(false);
+  const [channelAdminForm] = Form.useForm<ChannelAdminFormValues>();
   const viewRef = useRef(view);
   viewRef.current = view;
   const postPageRef = useRef(postPage);
@@ -404,7 +446,7 @@ export function SecondaryCategoryWorkspace({
   }, [postsTick]);
 
   function handleProductionChanged() {
-    onProductionChanged();
+    void onProductionChanged();
     void getAiWorkspace(category.id).then((workspace) => {
       setHasPosts(workspace.thumbnails.some((item) => item.status === 'COMPLETED'));
     }).catch(() => undefined);
@@ -454,28 +496,102 @@ export function SecondaryCategoryWorkspace({
     }
   }
 
+  async function setChannelCollected(channel: Channel, isCollected: boolean) {
+    setChannelSavingId(channel.id);
+    try {
+      await saveResource<Channel>(category.id, 'channels', { isCollected }, channel.id);
+      await onProductionChanged();
+      message.success(isCollected ? '频道已收录，将接收广告池推送' : '频道已移至未收录，不再接收广告池推送');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '收录状态更新失败');
+    } finally {
+      setChannelSavingId(undefined);
+    }
+  }
+
+  function openChannelAdmin(channel: Channel) {
+    setChannelAdminTarget(channel);
+    channelAdminForm.setFieldsValue(channelAdminDefaults);
+  }
+
+  async function submitChannelAdmin(values: ChannelAdminFormValues) {
+    if (!channelAdminTarget) return;
+    const { userId, ...permissions } = values;
+    const { isAnonymous: _, ...rights } = permissions;
+    if (!Object.values(rights).some(Boolean)) {
+      message.warning('至少选择一项管理员权限');
+      return;
+    }
+    setChannelAdminSaving(true);
+    try {
+      await promoteChannelAdmin(category.id, channelAdminTarget.id, userId.trim(), permissions);
+      message.success(`已将用户 ${userId.trim()} 添加为“${channelAdminTarget.name}”管理员`);
+      setChannelAdminTarget(undefined);
+      channelAdminForm.resetFields();
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '添加管理员失败');
+    } finally {
+      setChannelAdminSaving(false);
+    }
+  }
+
   const botNames = parent.bots.map((item) => item.name).join('、') || '未配置';
   const templateNames = parent.buttonTemplates.map((item) => item.name).join('、') || '未配置';
   const missingBot = parent.bots.length === 0;
+  const channelCounts = {
+    collected: category.channels.filter((item) => item.isCollected).length,
+    uncollected: category.channels.filter((item) => !item.isCollected).length,
+  };
+  const filteredChannelTab = category.channels.filter((item) => item.isCollected === (channelCollectionStatus === 'collected'));
+  const visibleChannels = filteredChannelTab.filter((item) => {
+    const name = channelFilters.name.trim().toLocaleLowerCase();
+    const identity = channelFilters.identity.trim().toLocaleLowerCase();
+    const accountKey = channelFilters.accountKey.trim().toLocaleLowerCase();
+    return (!name || item.name.toLocaleLowerCase().includes(name))
+      && (!identity || `${item.username ?? ''} ${item.chatId}`.toLocaleLowerCase().includes(identity.replace(/^@/, '')))
+      && (!accountKey || (item.accountKey ?? '').toLocaleLowerCase().includes(accountKey))
+      && (channelFilters.status === 'ALL' || item.status === channelFilters.status);
+  });
+  const hasChannelFilters = Boolean(channelFilters.name.trim() || channelFilters.identity.trim() || channelFilters.accountKey.trim() || channelFilters.status !== 'ALL');
+  const adTargetCount = category.channels.filter((item) => item.isCollected && item.status === 'ACTIVE').length;
 
   const channelColumns: ColumnsType<Channel> = [
     {
       title: '名称',
       key: 'name',
+      width: 180,
       render: (_, item) => <Text strong>{item.name || item.username || item.chatId}</Text>,
+    },
+    {
+      title: '所属账号',
+      dataIndex: 'accountKey',
+      key: 'accountKey',
+      width: 160,
+      render: (value: Channel['accountKey']) => value || <Text type="secondary">-</Text>,
     },
     {
       title: '标识',
       key: 'identity',
+      width: 180,
       render: (_, item) => <Text type="secondary">{item.username ? `@${item.username.replace(/^@/, '')}` : item.chatId}</Text>,
     },
     { title: '状态', key: 'status', width: 110, render: (_, item) => statusTag(item.status) },
     {
       title: '',
       key: 'actions',
-      width: 90,
+      width: 210,
       render: (_, item) => (
-        <Button type="link" size="small" icon={<EditOutlined />} onClick={() => onEditResource(category, 'channels', item.id)}>编辑</Button>
+        <Space size={0} wrap={false}>
+          {item.isCollected ? (
+            <Popconfirm title="将频道移至未收录？" description="此频道将不再接收广告池的手动和自动推送。" okText="移至未收录" cancelText="取消" onConfirm={() => void setChannelCollected(item, false)}>
+              <Button type="link" size="small" icon={<ClockCircleOutlined />} loading={channelSavingId === item.id}>取消收录</Button>
+            </Popconfirm>
+          ) : (
+            <Button type="link" size="small" icon={<CheckCircleOutlined />} loading={channelSavingId === item.id} onClick={() => void setChannelCollected(item, true)}>收录</Button>
+          )}
+          <Button type="link" size="small" icon={<UserAddOutlined />} onClick={() => openChannelAdmin(item)}>添加管理员</Button>
+          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => onEditResource(category, 'channels', item.id)}>编辑</Button>
+        </Space>
       ),
     },
   ];
@@ -553,7 +669,7 @@ export function SecondaryCategoryWorkspace({
             <div className="workspace-delivery">
               <div className="publish-summary">
                 {view === 'posts' && postLibraryTab === 'ads'
-                  ? `广告帖发到本分类 ${category.channels.length} 个频道，使用每条广告自己的按钮。`
+                  ? `广告帖仅发到本分类 ${adTargetCount} 个已收录且启用的频道，使用每条广告自己的按钮。`
                   : `将发到 ${category.channels.length} 个频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
               </div>
               <Card className="workspace-panel workspace-main-panel workspace-delivery-panel" bordered={false}>
@@ -613,21 +729,36 @@ export function SecondaryCategoryWorkspace({
                 )}
                 {view === 'channels' && (
                   <>
+                    <div className="posts-status-tabs" role="tablist" aria-label="频道收录状态">
+                      <button type="button" role="tab" aria-selected={channelCollectionStatus === 'collected'} className={channelCollectionStatus === 'collected' ? 'active' : ''} onClick={() => setChannelCollectionStatus('collected')}>
+                        <CheckCircleOutlined />已收录<span className="posts-status-count">{channelCounts.collected}</span>
+                      </button>
+                      <button type="button" role="tab" aria-selected={channelCollectionStatus === 'uncollected'} className={channelCollectionStatus === 'uncollected' ? 'active' : ''} onClick={() => setChannelCollectionStatus('uncollected')}>
+                        <ClockCircleOutlined />未收录<span className="posts-status-count">{channelCounts.uncollected}</span>
+                      </button>
+                    </div>
                     {hasPosts && category.channels.length === 0 && (
                       <Alert type="warning" showIcon className="workspace-alert" message="已有帖子，但还没有绑定频道，无法发布。" />
                     )}
-                    {category.channels.length === 0 ? (
-                      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有频道。">
-                        <Button type="primary" icon={<PlusOutlined />} onClick={() => onEditResource(category, 'channels')}>添加频道</Button>
+                    <div className="channel-filter-bar">
+                      <Input allowClear prefix={<SearchOutlined />} placeholder="搜索名称" value={channelFilters.name} onChange={(event) => setChannelFilters((current) => ({ ...current, name: event.target.value }))} />
+                      <Input allowClear prefix={<SearchOutlined />} placeholder="搜索标识" value={channelFilters.identity} onChange={(event) => setChannelFilters((current) => ({ ...current, identity: event.target.value }))} />
+                      <Input allowClear prefix={<SearchOutlined />} placeholder="搜索所属账号" value={channelFilters.accountKey} onChange={(event) => setChannelFilters((current) => ({ ...current, accountKey: event.target.value }))} />
+                      <Select aria-label="筛选频道状态" value={channelFilters.status} onChange={(status: ResourceStatus | 'ALL') => setChannelFilters((current) => ({ ...current, status }))} options={[{ value: 'ALL', label: '全部状态' }, { value: 'ACTIVE', label: '启用' }, { value: 'INACTIVE', label: '停用' }, { value: 'PENDING', label: '待验证' }, { value: 'ERROR', label: '异常' }]} />
+                      <Button icon={<ReloadOutlined />} disabled={!hasChannelFilters} onClick={() => setChannelFilters({ name: '', identity: '', accountKey: '', status: 'ALL' })}>重置</Button>
+                    </div>
+                    <div className="results-toolbar">
+                      <Button type="primary" icon={<PlusOutlined />} onClick={() => onEditResource(category, 'channels')}>添加频道</Button>
+                    </div>
+                    {visibleChannels.length === 0 ? (
+                      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={hasChannelFilters && filteredChannelTab.length > 0 ? '没有符合筛选条件的频道。' : channelCollectionStatus === 'collected' ? '还没有已收录的频道。' : '还没有未收录的频道。'}>
+                        {hasChannelFilters && filteredChannelTab.length > 0
+                          ? <Button icon={<ReloadOutlined />} onClick={() => setChannelFilters({ name: '', identity: '', accountKey: '', status: 'ALL' })}>重置筛选</Button>
+                          : channelCollectionStatus === 'collected' && channelCounts.uncollected > 0
+                          ? <Button onClick={() => setChannelCollectionStatus('uncollected')}>查看未收录频道</Button>
+                          : <Button type="primary" icon={<PlusOutlined />} onClick={() => onEditResource(category, 'channels')}>添加频道</Button>}
                       </Empty>
-                    ) : (
-                      <>
-                        <div className="results-toolbar">
-                          <Button type="primary" icon={<PlusOutlined />} onClick={() => onEditResource(category, 'channels')}>添加频道</Button>
-                        </div>
-                        <Table rowKey="id" columns={channelColumns} dataSource={category.channels} pagination={false} />
-                      </>
-                    )}
+                    ) : <Table rowKey="id" columns={channelColumns} dataSource={visibleChannels} pagination={false} scroll={{ x: 950 }} />}
                   </>
                 )}
               </Card>
@@ -635,6 +766,30 @@ export function SecondaryCategoryWorkspace({
           )}
         </>
       )}
+      <Modal
+        title={channelAdminTarget ? `为“${channelAdminTarget.name}”添加管理员` : '添加管理员'}
+        open={Boolean(channelAdminTarget)}
+        okText="添加管理员"
+        cancelText="取消"
+        confirmLoading={channelAdminSaving}
+        onOk={() => channelAdminForm.submit()}
+        onCancel={() => { if (!channelAdminSaving) { setChannelAdminTarget(undefined); channelAdminForm.resetFields(); } }}
+        destroyOnHidden
+      >
+        <Form form={channelAdminForm} layout="vertical" initialValues={channelAdminDefaults} onFinish={(values) => void submitChannelAdmin(values)}>
+          <Form.Item name="userId" label="Telegram 用户 ID" extra="请输入数字用户 ID，不能使用 @用户名。" rules={[{ required: true, message: '请输入 Telegram 用户 ID' }, { pattern: /^[1-9]\d*$/, message: '用户 ID 必须为正整数' }]}>
+            <Input inputMode="numeric" placeholder="例如：123456789" maxLength={16} />
+          </Form.Item>
+          <div className="form-divider">管理员权限</div>
+          <div className="channel-admin-permissions">
+            {channelAdminPermissionOptions.map((option) => (
+              <Form.Item key={option.key} name={option.key} valuePropName="checked" noStyle>
+                <Checkbox>{option.label}</Checkbox>
+              </Form.Item>
+            ))}
+          </div>
+        </Form>
+      </Modal>
     </div>
   );
 }
