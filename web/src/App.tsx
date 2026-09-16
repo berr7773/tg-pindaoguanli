@@ -429,8 +429,12 @@ export default function App() {
 
   async function publishPreview() {
     if (!previewPost) return;
+    if (previewPost.kind !== 'ad' && (previewPost.publishedAt || previewPost.deliveryStatus === 'SENT')) {
+      message.warning('该帖子已经发送过，不能重复发送');
+      return;
+    }
     if (!previewPost.channels.length) {
-      message.warning('还没有绑定频道，无法发布');
+      message.warning('还没有符合条件的启用频道，无法发布');
       return;
     }
     setPreviewPublishing(true);
@@ -438,7 +442,16 @@ export default function App() {
       const result = previewPost.kind === 'ad'
         ? await publishAdPost(previewPost.categoryId, previewPost.id)
         : await publishComposedPost(previewPost.categoryId, previewPost.id);
-      setPreviewPost({ ...previewPost, publishedAt: result.publishedAt });
+      const sentChannel = result.sent[0];
+      setPreviewPost({
+        ...previewPost,
+        publishedAt: result.publishedAt,
+        deliveryStatus: previewPost.kind === 'ad' ? previewPost.deliveryStatus : 'SENT',
+        assignedChannel: previewPost.kind === 'ad' || !sentChannel
+          ? previewPost.assignedChannel
+          : { name: sentChannel.name, username: null, chatId: sentChannel.chatId },
+        publishError: null,
+      });
       setPostsTick((tick) => tick + 1);
       const described = describePublishResult(result);
       if (described.type === 'success') message.success(described.text);
@@ -723,10 +736,14 @@ export default function App() {
       footer={(
         <Space>
           <Button onClick={() => setPreviewPost(null)}>关闭</Button>
-          {previewPost?.channels.length ? (
+          {previewPost?.kind !== 'ad' && (previewPost?.publishedAt || previewPost?.deliveryStatus === 'SENT') ? null : previewPost?.channels.length ? (
             <Popconfirm
-              title={previewPost.publishedAt ? '再次发到频道？' : '发布到频道？'}
-              description={`将发到 ${previewPost.channels.length} 个频道。`}
+              title={previewPost.kind === 'ad' && previewPost.publishedAt ? '再次发到频道？' : '发布到频道？'}
+              description={previewPost.kind === 'ad'
+                ? `将发到 ${previewPost.channels.length} 个已收录且启用的频道。`
+                : previewPost.assignedChannel
+                  ? `将发送到已分配频道“${previewPost.assignedChannel.name}”，成功后不可再次发送。`
+                  : '将按轮转顺序分配到 1 个启用频道，成功后不可再次发送。'}
               okText="发布"
               cancelText="取消"
               onConfirm={() => void publishPreview()}
@@ -741,7 +758,7 @@ export default function App() {
       width={560}
       destroyOnClose
     >
-      {previewPost && <div style={{ background: '#e6ebee', padding: 20, borderRadius: 12 }}><div style={{ maxWidth: 440, margin: '0 auto', background: '#fff', borderRadius: 12, overflow: 'hidden', boxShadow: '0 2px 8px rgba(0,0,0,.12)' }}>{previewPost.thumbnailUrl && <img src={previewPost.thumbnailUrl} alt={previewPost.title} style={{ width: '100%', maxHeight: 300, objectFit: 'cover', display: 'block' }} />}<div style={{ padding: 14 }}><Text strong>{previewPost.title}</Text><Typography.Paragraph style={{ whiteSpace: 'pre-wrap', margin: '10px 0 12px' }}>{previewPost.content}</Typography.Paragraph>{previewPost.buttons.length > 0 && <><Space size={8} wrap>{previewPost.silent ? <Tag>静默发送</Tag> : null}</Space><TelegramButtonGrid buttons={previewPost.buttons} size="middle" /></>}<div style={{ marginTop: 10, textAlign: 'right' }}><Text type="secondary" style={{ fontSize: 12 }}>{new Date(previewPost.createdAt).toLocaleString()}</Text></div></div></div>{previewPost.channels.length > 0 && <div style={{ marginTop: 12, textAlign: 'center' }}><Text type="secondary">目标频道：</Text>{previewPost.channels.map((channel) => <Tag key={channel.chatId}>{channel.username ? `@${channel.username.replace(/^@/, '')}` : channel.name}</Tag>)}</div>}</div>}
+      {previewPost && <div style={{ background: '#e6ebee', padding: 20, borderRadius: 12 }}><div style={{ maxWidth: 440, margin: '0 auto', background: '#fff', borderRadius: 12, overflow: 'hidden', boxShadow: '0 2px 8px rgba(0,0,0,.12)' }}>{previewPost.thumbnailUrl && <img src={previewPost.thumbnailUrl} alt={previewPost.title} style={{ width: '100%', maxHeight: 300, objectFit: 'cover', display: 'block' }} />}<div style={{ padding: 14 }}><Text strong>{previewPost.title}</Text><Typography.Paragraph style={{ whiteSpace: 'pre-wrap', margin: '10px 0 12px' }}>{previewPost.content}</Typography.Paragraph>{previewPost.buttons.length > 0 && <><Space size={8} wrap>{previewPost.silent ? <Tag>静默发送</Tag> : null}</Space><TelegramButtonGrid buttons={previewPost.buttons} size="middle" /></>}<div style={{ marginTop: 10, textAlign: 'right' }}><Text type="secondary" style={{ fontSize: 12 }}>{new Date(previewPost.createdAt).toLocaleString()}</Text></div></div></div>{previewPost.kind === 'ad' ? (previewPost.channels.length > 0 && <div style={{ marginTop: 12, textAlign: 'center' }}><Text type="secondary">目标频道：</Text>{previewPost.channels.map((channel) => <Tag key={channel.chatId}>{channel.username ? `@${channel.username.replace(/^@/, '')}` : channel.name}</Tag>)}</div>) : <div style={{ marginTop: 12, textAlign: 'center' }}><Text type="secondary">目标频道：</Text><Tag>{previewPost.assignedChannel ? (previewPost.assignedChannel.username ? `@${previewPost.assignedChannel.username.replace(/^@/, '')}` : previewPost.assignedChannel.name) : previewPost.publishedAt ? '历史数据未记录频道' : '发布时按轮转顺序分配'}</Tag></div>}</div>}
     </Modal>
     <Modal title={editingUser ? '编辑用户' : '新建用户'} open={userModalOpen} onCancel={() => { setUserModalOpen(false); setEditingUser(null); }} onOk={() => void submitUser()} okText={editingUser ? '保存' : '创建'} cancelText="取消">
       <Form form={userForm} layout="vertical">

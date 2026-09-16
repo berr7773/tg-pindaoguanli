@@ -30,9 +30,10 @@ queue = "REPLACE_WITH_QUEUE_NAME"
 
 [[queues.consumers]]
 queue = "REPLACE_WITH_QUEUE_NAME"
-max_batch_size = 2
+max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 0
+max_concurrency = 1
 
 [observability]
 enabled = true

@@ -171,7 +171,11 @@ export interface ComposedPost {
   thumbnailUrl: string | null;
   buttons: Array<{ label: string; url: string }>;
   silent: boolean;
-  channels: Array<{ name: string; username: string | null; chatId: string }>;
+  channels: Array<{ id?: string; name: string; username: string | null; chatId: string }>;
+  assignedChannel: { id?: string; name: string; username: string | null; chatId: string } | null;
+  deliveryStatus: 'UNSENT' | 'SENDING' | 'FAILED' | 'SENT';
+  publishError: string | null;
+  publishAttemptCount: number;
   createdAt: string;
   publishedAt: string | null;
   kind?: 'article' | 'ad';

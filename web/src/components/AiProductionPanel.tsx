@@ -284,7 +284,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
       setThumbnails((current) => [...next, ...current]);
       pendingKindsRef.current.thumbs = true;
       pendingWatchRef.current = true;
-      message.success(`已加入后台队列 ${next.length} 个`);
+      message.success(`已加入配图队列 ${next.length} 个，将逐张生成`);
     } catch (error) {
       message.error(error instanceof Error ? error.message : '缩略图排队失败');
     } finally {

@@ -464,8 +464,12 @@ export function SecondaryCategoryWorkspace({
   }
 
   async function publishPost(post: ComposedPost) {
+    if (post.publishedAt || post.deliveryStatus === 'SENT') {
+      message.warning('该帖子已经发送过，不能重复发送');
+      return;
+    }
     if (!post.channels.length) {
-      message.warning('还没有绑定频道，无法发布');
+      message.warning('还没有启用中的频道，无法发布');
       setView('channels');
       return;
     }
@@ -554,6 +558,7 @@ export function SecondaryCategoryWorkspace({
   });
   const hasChannelFilters = Boolean(channelFilters.name.trim() || channelFilters.identity.trim() || channelFilters.accountKey.trim() || channelFilters.status !== 'ALL');
   const adTargetCount = category.channels.filter((item) => item.isCollected && item.status === 'ACTIVE').length;
+  const postTargetCount = category.channels.filter((item) => item.status === 'ACTIVE').length;
 
   const channelColumns: ColumnsType<Channel> = [
     {
@@ -670,7 +675,7 @@ export function SecondaryCategoryWorkspace({
               <div className="publish-summary">
                 {view === 'posts' && postLibraryTab === 'ads'
                   ? `广告帖仅发到本分类 ${adTargetCount} 个已收录且启用的频道，使用每条广告自己的按钮。`
-                  : `将发到 ${category.channels.length} 个频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
+                  : `普通帖子按轮转顺序一对一发送 · ${postTargetCount} 个启用频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
               </div>
               <Card className="workspace-panel workspace-main-panel workspace-delivery-panel" bordered={false}>
                 {view === 'posts' && (
@@ -701,11 +706,21 @@ export function SecondaryCategoryWorkspace({
                         : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有待发送的帖子。配图完成后会自动进入。"><Button type="primary" onClick={() => setView('produce')}>去内容生产</Button></Empty> }}
                       renderItem={(post) => (
                         <List.Item actions={[<Space key="actions" size={0} wrap={false}>
-                          {post.channels.length === 0
-                            ? <Button type="link" icon={<SendOutlined />} onClick={() => void publishPost(post)}>{postSendStatus === 'sent' ? '再次发布' : '发布'}</Button>
-                            : <Popconfirm title={postSendStatus === 'sent' ? '再次发到频道？' : '发布到频道？'} description={`将用一级「${parent.name}」的机器人发到 ${post.channels.length} 个频道。`} okText="发布" cancelText="取消" onConfirm={() => void publishPost(post)}>
-                              <Button type="link" icon={<SendOutlined />} loading={publishingId === post.id}>{postSendStatus === 'sent' ? '再次发布' : '发布'}</Button>
-                            </Popconfirm>}
+                          {!post.publishedAt && post.deliveryStatus !== 'SENT' && (post.deliveryStatus === 'SENDING'
+                            ? <Button type="link" icon={<SendOutlined />} disabled>发送中</Button>
+                            : post.channels.length === 0
+                              ? <Button type="link" icon={<SendOutlined />} onClick={() => void publishPost(post)}>{post.deliveryStatus === 'FAILED' ? '重试发送' : '发布'}</Button>
+                              : <Popconfirm
+                                  title={post.deliveryStatus === 'FAILED' ? '重试发送？' : '发布到频道？'}
+                                  description={post.assignedChannel
+                                    ? `将发送到已分配频道“${post.assignedChannel.name}”，成功后不可再次发送。`
+                                    : `将按轮转顺序分配到 1 个启用频道，成功后不可再次发送。`}
+                                  okText="发布"
+                                  cancelText="取消"
+                                  onConfirm={() => void publishPost(post)}
+                                >
+                                  <Button type="link" icon={<SendOutlined />} loading={publishingId === post.id}>{post.deliveryStatus === 'FAILED' ? '重试发送' : '发布'}</Button>
+                                </Popconfirm>)}
                           <Button type="link" icon={<BookOutlined />} onClick={() => onPreviewPost(post)}>预览</Button>
                           <Popconfirm title="永久删除这篇帖子？" description="内容和关联缩略图将一并删除，无法恢复。" okText="永久删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => void removePost(post)}><Button type="link" danger icon={<DeleteOutlined />}>删除</Button></Popconfirm>
                         </Space>]}>
@@ -716,7 +731,15 @@ export function SecondaryCategoryWorkspace({
                               <Text type="secondary">{new Date(postSendStatus === 'sent' && post.publishedAt ? post.publishedAt : post.createdAt).toLocaleString()}</Text>
                               <Text type="secondary">{post.buttons.length} 个按钮</Text>
                               {post.silent ? <Tag>静默发送</Tag> : null}
-                              {postSendStatus === 'pending' ? <Tag color="processing">待发送</Tag> : <Tag color="success">已发送</Tag>}
+                              {post.publishedAt || post.deliveryStatus === 'SENT'
+                                ? <Tag color="success">{post.assignedChannel ? `已发送至 ${post.assignedChannel.name}` : '历史已发送'}</Tag>
+                                : post.deliveryStatus === 'FAILED'
+                                  ? <Tag color="error">发送失败</Tag>
+                                  : post.deliveryStatus === 'SENDING'
+                                    ? <Tag color="processing">发送中</Tag>
+                                    : <Tag color="processing">待发送</Tag>}
+                              {!post.publishedAt && post.assignedChannel ? <Tag>{`已分配 ${post.assignedChannel.name}`}</Tag> : null}
+                              {post.publishError ? <Text type="danger" title={post.publishError}>{post.publishError}</Text> : null}
                             </Space>}
                           />
                         </List.Item>
