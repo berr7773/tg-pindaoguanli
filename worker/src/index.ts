@@ -242,49 +242,44 @@ function parseTitleList(raw: string, count: number) {
   }
 }
 
+const AI_TEXT_TIMEOUT_MS = 2 * 60_000;
+const AI_TEXT_LEASE_MS = 4 * 60_000;
+
 async function aiText(env: Env, user: string, system = telegramSystemPrompt) {
   const settings = await getAiSettings(env);
-  const response = await fetch(aiEndpoint(settings.base_url, 'chat/completions'), {
-    method: 'POST',
-    headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model: settings.text_model,
-      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      stream: true,
-    }),
-    signal: AbortSignal.timeout(180_000),
-  });
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({})) as { error?: { message?: string }; message?: string };
-    const detail = payload.error?.message || payload.message;
-    throw new Error(detail ? `阿里云文本模型调用失败（${response.status}）：${detail}` : `阿里云文本模型调用失败（${response.status}）`);
+  const disableThinking = /^qwen3\.[5-8]-(?:flash|plus|max)(?:-|$)/i.test(settings.text_model);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), AI_TEXT_TIMEOUT_MS);
+  try {
+    const response = await fetch(aiEndpoint(settings.base_url, 'chat/completions'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: settings.text_model,
+        messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+        stream: false,
+        ...(disableThinking ? { enable_thinking: false } : {}),
+      }),
+      signal: controller.signal,
+    });
+    const payload = await response.json().catch(() => ({})) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: { message?: string };
+      message?: string;
+    };
+    if (!response.ok) {
+      const detail = payload.error?.message || payload.message;
+      throw new Error(detail ? `阿里云文本模型调用失败（${response.status}）：${detail}` : `阿里云文本模型调用失败（${response.status}）`);
+    }
+    const content = payload.choices?.[0]?.message?.content?.trim() ?? '';
+    if (!content) throw new Error('阿里云文本模型返回了空内容');
+    return content;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('阿里云文本模型响应超过 2 分钟，请手动重试');
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('阿里云文本模型没有返回响应流');
-  const decoder = new TextDecoder();
-  let pending = '';
-  let content = '';
-  const consumeLine = (line: string) => {
-    if (!line.startsWith('data:')) return;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') return;
-    try {
-      const event = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }> };
-      content += event.choices?.[0]?.delta?.content ?? event.choices?.[0]?.message?.content ?? '';
-    } catch { /* Ignore non-JSON keepalive events. */ }
-  };
-  while (true) {
-    const { value, done } = await reader.read();
-    pending += decoder.decode(value, { stream: !done });
-    const lines = pending.split(/\r?\n/);
-    pending = lines.pop() ?? '';
-    for (const line of lines) consumeLine(line);
-    if (done) break;
-  }
-  consumeLine(pending);
-  content = content.trim();
-  if (!content) throw new Error('阿里云文本模型返回了空内容');
-  return content;
 }
 
 async function generateTitleList(env: Env, ctx: PromptContext, topic: string, count: number, override?: string) {
@@ -734,6 +729,35 @@ async function markUnexpectedJobFailure(env: Env, job: ProductionJob, error: unk
     await env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status IN ('QUEUED', 'RUNNING')").bind(message, timestamp, timestamp, job.thumbnailId, job.tenantId).run();
   }
   console.error(JSON.stringify({ event: 'ai_job_failed', type: job.type, tenantId: job.tenantId, message }));
+}
+
+async function recoverStaleTextJobs(env: Env) {
+  const staleBefore = new Date(Date.now() - AI_TEXT_LEASE_MS).toISOString();
+  const message = 'AI 任务执行超时或 Worker 中断，请手动重试';
+  const [titles, articles] = await Promise.all([
+    env.DB.prepare("SELECT id, tenant_id, category_id, topic, title FROM ai_titles WHERE status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?) ORDER BY created_at ASC LIMIT 100")
+      .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; topic: string; title: string }>(),
+    env.DB.prepare("SELECT id, tenant_id, category_id, title FROM ai_articles WHERE status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?) ORDER BY created_at ASC LIMIT 100")
+      .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; title: string }>(),
+  ]);
+  for (const row of titles.results ?? []) {
+    const timestamp = now();
+    const updated = await env.DB.prepare("UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
+      .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore).run();
+    if (Number(updated.meta.changes ?? 0) > 0) {
+      await writeGenerationLog(env.DB, row.tenant_id, row.category_id, 'TITLE', 'FAILED', row.title || row.topic, message);
+      console.warn(JSON.stringify({ event: 'ai_stale_job_recovered', type: 'titles', tenantId: row.tenant_id, id: row.id }));
+    }
+  }
+  for (const row of articles.results ?? []) {
+    const timestamp = now();
+    const updated = await env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
+      .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore).run();
+    if (Number(updated.meta.changes ?? 0) > 0) {
+      await writeGenerationLog(env.DB, row.tenant_id, row.category_id, 'ARTICLE', 'FAILED', row.title, message);
+      console.warn(JSON.stringify({ event: 'ai_stale_job_recovered', type: 'article', tenantId: row.tenant_id, id: row.id }));
+    }
+  }
 }
 
 async function recoverPendingThumbnailPolls(env: Env) {
@@ -2140,6 +2164,7 @@ export default {
   fetch: app.fetch,
   scheduled: async (_controller: ScheduledController, env: Env) => {
     if (env.CACHE) await env.CACHE.put('last-cron', new Date().toISOString(), { expirationTtl: 3600 });
+    await recoverStaleTextJobs(env);
     await recoverPendingThumbnailPolls(env);
     await drainDuePublishes(env);
     await drainDueAdPublishes(env);
