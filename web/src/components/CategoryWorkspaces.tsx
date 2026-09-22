@@ -346,7 +346,7 @@ function scheduleSummary(schedule?: PublishSchedule | null) {
   if (!schedule || schedule.intervalHours <= 0) return '自动发送已关闭，只手动发布。';
   const last = schedule.lastPublishedAt ? new Date(schedule.lastPublishedAt).toLocaleString() : '尚未发送';
   const next = schedule.nextEligibleAt ? new Date(schedule.nextEligibleAt).toLocaleString() : '现在';
-  return `每 ${schedule.intervalHours} 小时自动发最早一条未发帖 · 上次 ${last} · 下一次最早 ${next}`;
+  return `每 ${schedule.intervalHours} 小时为全部启用频道各发送 1 条未发帖 · 上轮 ${last} · 下一轮 ${next}`;
 }
 
 export function SecondaryCategoryWorkspace({
@@ -675,7 +675,7 @@ export function SecondaryCategoryWorkspace({
               <div className="publish-summary">
                 {view === 'posts' && postLibraryTab === 'ads'
                   ? `广告帖仅发到本分类 ${adTargetCount} 个已收录且启用的频道，使用每条广告自己的按钮。`
-                  : `普通帖子按轮转顺序一对一发送 · ${postTargetCount} 个启用频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
+                  : `普通帖子每轮为全部启用频道各分配 1 条未发送帖子 · ${postTargetCount} 个启用频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
               </div>
               <Card className="workspace-panel workspace-main-panel workspace-delivery-panel" bordered={false}>
                 {view === 'posts' && (

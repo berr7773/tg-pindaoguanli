@@ -202,6 +202,14 @@ export async function retryAiTask(stage: AiTaskRecord['stage'], taskId: string):
   await request(`/api/ai-tasks/${stage}/${encodeURIComponent(taskId)}/retry`, { method: 'POST' });
 }
 
+export async function deleteAiTaskLogs(tasks: Array<Pick<AiTaskRecord, 'id' | 'stage'>>): Promise<{ ok: boolean; deleted: number }> {
+  return request('/api/ai-tasks', { method: 'DELETE', body: JSON.stringify({ tasks }) });
+}
+
+export async function clearAiTaskLogs(): Promise<{ ok: boolean; deleted: number }> {
+  return request('/api/ai-tasks/completed', { method: 'DELETE' });
+}
+
 export async function clearGenerationLogs(): Promise<{ ok: boolean; deleted: number }> {
   return request('/api/generation-logs', { method: 'DELETE' });
 }

@@ -1,5 +1,7 @@
-import { Button, Card, Pagination, Space, Table, Tabs, Tag, Tooltip, Typography } from 'antd';
-import { ReloadOutlined, RetweetOutlined } from '@ant-design/icons';
+import { useEffect, useState } from 'react';
+import type { Key } from 'react';
+import { Button, Card, Pagination, Popconfirm, Space, Table, Tabs, Tag, Tooltip, Typography } from 'antd';
+import { DeleteOutlined, ReloadOutlined, RetweetOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import type { AiTaskRecord, AiTaskSummary, AiTaskView } from '../types';
 
@@ -14,10 +16,13 @@ type Props = {
   page: number;
   pageSize: number;
   total: number;
+  deleting: boolean;
   onViewChange: (view: AiTaskView) => void;
   onRefresh: () => void;
   onPageChange: (page: number, pageSize: number) => void;
   onRetry: (task: AiTaskRecord) => void;
+  onDelete: (tasks: AiTaskRecord[]) => void;
+  onClear: () => void;
 };
 
 const stageLabel: Record<AiTaskRecord['stage'], string> = {
@@ -46,11 +51,22 @@ export default function AiTaskLogPanel({
   page,
   pageSize,
   total,
+  deleting,
   onViewChange,
   onRefresh,
   onPageChange,
   onRetry,
+  onDelete,
+  onClear,
 }: Props) {
+  const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
+
+  useEffect(() => {
+    setSelectedRowKeys([]);
+  }, [view, page]);
+
+  const selectedTasks = tasks.filter((task) => selectedRowKeys.includes(`${task.stage}:${task.id}`));
+
   const queueColumns: ColumnsType<AiTaskRecord> = [
     { title: '顺序', dataIndex: 'queuePosition', width: 76, render: (position: number | null) => position ? <Text strong>#{position}</Text> : '-' },
     { title: '任务', key: 'task', render: (_, task) => <Space size={8}><Tag color="blue">{stageLabel[task.stage]}</Tag><Text ellipsis={{ tooltip: task.itemName }} style={{ maxWidth: 360 }}>{task.itemName}</Text></Space> },
@@ -78,9 +94,41 @@ export default function AiTaskLogPanel({
       <div className="table-heading">
         <div>
           <Title level={5}>AI 生成任务</Title>
-          <Text type="secondary">排队任务按提交顺序执行；失败任务可在完成记录中手动重试。</Text>
+          <Text type="secondary">排队任务按提交顺序执行；成功与失败记录分开管理，删除日志不会删除生成内容。</Text>
         </div>
-        <Button icon={<ReloadOutlined />} loading={loading} onClick={onRefresh}>刷新</Button>
+        <Space wrap>
+          {view !== 'queue' && (
+            <>
+              <Popconfirm
+                title={`删除选中的 ${selectedTasks.length} 条日志？`}
+                description="只清除日志显示，不删除已生成的内容。"
+                okText="删除"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                disabled={!selectedTasks.length}
+                onConfirm={() => {
+                  onDelete(selectedTasks);
+                  setSelectedRowKeys([]);
+                }}
+              >
+                <Button danger icon={<DeleteOutlined />} disabled={!selectedTasks.length} loading={deleting}>
+                  删除所选{selectedTasks.length ? ` (${selectedTasks.length})` : ''}
+                </Button>
+              </Popconfirm>
+              <Popconfirm
+                title="清空全部成功和失败日志？"
+                description="只清除日志显示，不删除已生成的标题、正文、图片或帖子。"
+                okText="清空日志"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                onConfirm={onClear}
+              >
+                <Button danger icon={<DeleteOutlined />} loading={deleting}>一键清空日志</Button>
+              </Popconfirm>
+            </>
+          )}
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={onRefresh}>刷新</Button>
+        </Space>
       </div>
       <div className="ai-task-tabs">
         <Tabs
@@ -88,7 +136,8 @@ export default function AiTaskLogPanel({
           onChange={(key) => onViewChange(key as AiTaskView)}
           items={[
             { key: 'queue', label: `排队任务 ${summary.queued + summary.running}` },
-            { key: 'completed', label: `已完成 ${summary.completed + summary.failed}` },
+            { key: 'success', label: `成功任务 ${summary.completed}` },
+            { key: 'failed', label: `失败任务 ${summary.failed}` },
           ]}
         />
       </div>
@@ -97,9 +146,10 @@ export default function AiTaskLogPanel({
         loading={loading}
         dataSource={tasks}
         columns={view === 'queue' ? queueColumns : completedColumns}
+        rowSelection={view === 'queue' ? undefined : { selectedRowKeys, onChange: setSelectedRowKeys }}
         pagination={false}
         scroll={{ x: view === 'queue' ? 1230 : 1180 }}
-        locale={{ emptyText: view === 'queue' ? '当前没有排队任务' : '当前没有已完成任务' }}
+        locale={{ emptyText: view === 'queue' ? '当前没有排队任务' : view === 'success' ? '当前没有成功任务' : '当前没有失败任务' }}
       />
       <Pagination
         className="ai-task-pagination"

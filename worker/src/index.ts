@@ -1351,16 +1351,77 @@ async function publishCompletedArticle(env: Env, tenantId: string, categoryId: s
 }
 
 async function drainDuePublishes(env: Env) {
-  const categories = await env.DB.prepare("SELECT id, tenant_id, publish_interval_hours FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND publish_interval_hours > 0").all<{ id: string; tenant_id: string; publish_interval_hours: number }>();
+  const categories = await env.DB.prepare("SELECT id, tenant_id, parent_id, publish_interval_hours, post_last_cycle_at FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND publish_interval_hours > 0").all<{ id: string; tenant_id: string; parent_id: string; publish_interval_hours: number; post_last_cycle_at: string | null }>();
   for (const category of categories.results ?? []) {
     const intervalHours = Number(category.publish_interval_hours ?? 0);
     if (intervalHours <= 0) continue;
-    const last = await env.DB.prepare('SELECT MAX(published_at) AS last_at FROM ai_articles WHERE category_id = ? AND tenant_id = ?').bind(category.id, category.tenant_id).first<{ last_at: string | null }>();
-    if (last?.last_at && Date.now() - Date.parse(last.last_at) < intervalHours * 60 * 60 * 1000) continue;
-    const post = await env.DB.prepare(`SELECT article.id, article.title FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND article.published_at IS NULL AND article.publish_status IN ('UNSENT', 'FAILED') AND ${completePostExists} ORDER BY article.created_at ASC LIMIT 1`).bind(category.id, category.tenant_id).first<{ id: string; title: string }>();
-    if (!post) continue;
-    const result = await publishCompletedArticle(env, category.tenant_id, category.id, post.id);
-    await writeGenerationLog(env.DB, category.tenant_id, category.id, 'ARTICLE', result.ok ? 'SUCCESS' : 'FAILED', post.title, result.ok ? '自动发布成功' : `自动发布失败：${result.error ?? '未知错误'}`).catch(() => undefined);
+    const intervalMs = intervalHours * 60 * 60 * 1000;
+    if (category.post_last_cycle_at && Date.now() - Date.parse(category.post_last_cycle_at) < intervalMs) continue;
+
+    const [channels, bot] = await Promise.all([
+      env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC")
+        .bind(category.id, category.tenant_id).all<{ id: string; name: string; chat_id: string }>(),
+      env.DB.prepare("SELECT id FROM bots WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' LIMIT 1")
+        .bind(category.parent_id, category.tenant_id).first<{ id: string }>(),
+    ]);
+    const targets = channels.results ?? [];
+    if (!targets.length || !bot) continue;
+
+    const [assignedPosts, unassignedPosts] = await Promise.all([
+      env.DB.prepare(`WITH ranked AS (
+        SELECT article.id, article.title, article.assigned_channel_id,
+          ROW_NUMBER() OVER (
+            PARTITION BY article.assigned_channel_id
+            ORDER BY CASE article.publish_status WHEN 'FAILED' THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC
+          ) AS channel_rank
+        FROM ai_articles article
+        INNER JOIN channels channel ON channel.id = article.assigned_channel_id
+          AND channel.category_id = article.category_id
+          AND channel.tenant_id = article.tenant_id
+          AND channel.status = 'ACTIVE'
+        WHERE article.category_id = ? AND article.tenant_id = ?
+          AND article.status = 'COMPLETED' AND article.published_at IS NULL
+          AND article.publish_status IN ('UNSENT', 'FAILED') AND ${completePostExists}
+      ) SELECT id, title, assigned_channel_id FROM ranked WHERE channel_rank = 1`)
+        .bind(category.id, category.tenant_id).all<{ id: string; title: string; assigned_channel_id: string }>(),
+      env.DB.prepare(`SELECT article.id, article.title FROM ai_articles article
+        WHERE article.category_id = ? AND article.tenant_id = ?
+          AND article.status = 'COMPLETED' AND article.published_at IS NULL
+          AND article.publish_status IN ('UNSENT', 'FAILED') AND ${completePostExists}
+          AND NOT EXISTS (
+            SELECT 1 FROM channels channel
+            WHERE channel.id = article.assigned_channel_id
+              AND channel.category_id = article.category_id
+              AND channel.tenant_id = article.tenant_id
+              AND channel.status = 'ACTIVE'
+          )
+        ORDER BY CASE article.publish_status WHEN 'FAILED' THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC
+        LIMIT ?`)
+        .bind(category.id, category.tenant_id, targets.length).all<{ id: string; title: string }>(),
+    ]);
+    const assignedByChannel = new Map((assignedPosts.results ?? []).map((post) => [post.assigned_channel_id, post]));
+    const available = [...(unassignedPosts.results ?? [])];
+    const batch = targets.flatMap((channel) => {
+      const post = assignedByChannel.get(channel.id) ?? available.shift();
+      return post ? [{ post, channel }] : [];
+    });
+    if (!batch.length) continue;
+
+    const cycleStartedAt = now();
+    const dueBefore = new Date(Date.now() - intervalMs).toISOString();
+    const claimed = await env.DB.prepare("UPDATE categories SET post_last_cycle_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND publish_interval_hours > 0 AND (post_last_cycle_at IS NULL OR post_last_cycle_at <= ?)")
+      .bind(cycleStartedAt, cycleStartedAt, category.id, category.tenant_id, dueBefore).run();
+    if (!Number(claimed.meta.changes ?? 0)) continue;
+
+    const assignments = await env.DB.batch(batch.map(({ post, channel }) => env.DB.prepare("UPDATE ai_articles SET assigned_channel_id = ?, assigned_channel_name = ?, assigned_channel_chat_id = ? WHERE id = ? AND category_id = ? AND tenant_id = ? AND published_at IS NULL AND publish_status IN ('UNSENT', 'FAILED')")
+      .bind(channel.id, channel.name, channel.chat_id, post.id, category.id, category.tenant_id)));
+    for (let index = 0; index < batch.length; index += 1) {
+      if (!Number(assignments[index]?.meta.changes ?? 0)) continue;
+      const { post, channel } = batch[index]!;
+      const result = await publishCompletedArticle(env, category.tenant_id, category.id, post.id);
+      await writeGenerationLog(env.DB, category.tenant_id, category.id, 'ARTICLE', result.ok ? 'SUCCESS' : 'FAILED', post.title, result.ok ? `自动发布成功：${channel.name}` : `自动发布失败：${result.error ?? '未知错误'}`).catch(() => undefined);
+    }
+    console.log(JSON.stringify({ event: 'category_publish_cycle', tenantId: category.tenant_id, categoryId: category.id, channelCount: targets.length, scheduledCount: batch.length, cycleStartedAt }));
   }
 }
 
@@ -1774,7 +1835,7 @@ function registerApi(prefix: string) {
   app.get(`${prefix}/ai-tasks`, async (c) => {
     const tenantId = c.get('tenantId');
     const parsed = z.object({
-      view: z.enum(['queue', 'completed']).default('queue'),
+      view: z.enum(['queue', 'success', 'failed']).default('queue'),
       page: z.coerce.number().int().min(1).default(1),
       pageSize: z.coerce.number().int().min(1).max(100).default(20),
     }).safeParse(c.req.query());
@@ -1790,7 +1851,8 @@ function registerApi(prefix: string) {
       FROM ai_titles task
       INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
       LEFT JOIN ai_api_keys key ON key.id = task.ai_key_id AND key.tenant_id = task.tenant_id
-      WHERE task.tenant_id = ?
+      LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'TITLE' AND hidden.task_id = task.id
+      WHERE task.tenant_id = ? AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))
       UNION ALL
       SELECT task.id, task.category_id, category.name AS category_name, 'ARTICLE' AS stage,
         task.status, task.title AS item_name,
@@ -1799,7 +1861,8 @@ function registerApi(prefix: string) {
       FROM ai_articles task
       INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
       LEFT JOIN ai_api_keys key ON key.id = task.ai_key_id AND key.tenant_id = task.tenant_id
-      WHERE task.tenant_id = ?
+      LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'ARTICLE' AND hidden.task_id = task.id
+      WHERE task.tenant_id = ? AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))
       UNION ALL
       SELECT task.id, task.category_id, category.name AS category_name, 'THUMBNAIL' AS stage,
         task.status, task.article_title AS item_name,
@@ -1808,8 +1871,11 @@ function registerApi(prefix: string) {
       FROM ai_thumbnails task
       INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
       LEFT JOIN ai_api_keys key ON key.id = task.ai_key_id AND key.tenant_id = task.tenant_id
-      WHERE task.tenant_id = ?`;
-    const statusFilter = view === 'queue' ? "status IN ('QUEUED', 'RUNNING')" : "status IN ('COMPLETED', 'FAILED')";
+      LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'THUMBNAIL' AND hidden.task_id = task.id
+      WHERE task.tenant_id = ? AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))`;
+    const statusFilter = view === 'queue'
+      ? "status IN ('QUEUED', 'RUNNING')"
+      : view === 'success' ? "status = 'COMPLETED'" : "status = 'FAILED'";
     const orderBy = view === 'queue'
       ? "CASE status WHEN 'RUNNING' THEN 0 ELSE 1 END ASC, created_at ASC, id ASC"
       : 'COALESCE(finished_at, updated_at, created_at) DESC, id DESC';
@@ -1822,9 +1888,17 @@ function registerApi(prefix: string) {
         SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed,
         SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed
         FROM (
-          SELECT status FROM ai_titles WHERE tenant_id = ?
-          UNION ALL SELECT status FROM ai_articles WHERE tenant_id = ?
-          UNION ALL SELECT status FROM ai_thumbnails WHERE tenant_id = ?
+          SELECT task.status FROM ai_titles task
+          LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'TITLE' AND hidden.task_id = task.id
+          WHERE task.tenant_id = ? AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))
+          UNION ALL
+          SELECT task.status FROM ai_articles task
+          LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'ARTICLE' AND hidden.task_id = task.id
+          WHERE task.tenant_id = ? AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))
+          UNION ALL
+          SELECT task.status FROM ai_thumbnails task
+          LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'THUMBNAIL' AND hidden.task_id = task.id
+          WHERE task.tenant_id = ? AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))
         )`).bind(tenantId, tenantId, tenantId).first<{ queued: number | null; running: number | null; completed: number | null; failed: number | null }>(),
     ]);
     const summary = {
@@ -1847,10 +1921,40 @@ function registerApi(prefix: string) {
       queuePosition: view === 'queue' ? offset + index + 1 : null,
       createdAt: String(row.created_at),
       startedAt: row.started_at ? String(row.started_at) : null,
-      finishedAt: row.finished_at ? String(row.finished_at) : (view === 'completed' ? String(row.updated_at ?? row.created_at) : null),
+      finishedAt: row.finished_at ? String(row.finished_at) : (view !== 'queue' ? String(row.updated_at ?? row.created_at) : null),
     }));
-    const total = view === 'queue' ? summary.queued + summary.running : summary.completed + summary.failed;
+    const total = view === 'queue' ? summary.queued + summary.running : view === 'success' ? summary.completed : summary.failed;
     return c.json({ data, summary, pagination: { page, pageSize, total } });
+  });
+
+  app.delete(`${prefix}/ai-tasks`, async (c) => {
+    const parsed = z.object({ tasks: z.array(z.object({ stage: z.enum(['TITLE', 'ARTICLE', 'THUMBNAIL']), id: z.string().min(1) })).min(1).max(100) }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择 1-100 条任务日志' }, 400);
+    const tenantId = c.get('tenantId');
+    const timestamp = now();
+    const tableByStage = { TITLE: 'ai_titles', ARTICLE: 'ai_articles', THUMBNAIL: 'ai_thumbnails' } as const;
+    const statements = parsed.data.tasks.map((task) => c.env.DB.prepare(`INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at)
+      SELECT ?, ?, task.id, ? FROM ${tableByStage[task.stage]} task
+      LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = ? AND hidden.task_id = task.id
+      WHERE task.id = ? AND task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED')
+        AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))`)
+      .bind(tenantId, task.stage, timestamp, task.stage, task.id, tenantId));
+    const results = await c.env.DB.batch(statements);
+    const deleted = results.reduce((total, result) => total + Number(result.meta.changes ?? 0), 0);
+    return c.json({ ok: true, deleted });
+  });
+
+  app.delete(`${prefix}/ai-tasks/completed`, async (c) => {
+    const tenantId = c.get('tenantId');
+    const timestamp = now();
+    const results = await c.env.DB.batch([
+      c.env.DB.prepare("INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'TITLE', task.id, ? FROM ai_titles task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'TITLE' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))").bind(timestamp, tenantId),
+      c.env.DB.prepare("INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'ARTICLE', task.id, ? FROM ai_articles task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'ARTICLE' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))").bind(timestamp, tenantId),
+      c.env.DB.prepare("INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'THUMBNAIL', task.id, ? FROM ai_thumbnails task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'THUMBNAIL' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))").bind(timestamp, tenantId),
+      c.env.DB.prepare('DELETE FROM generation_logs WHERE tenant_id = ?').bind(tenantId),
+    ]);
+    const deleted = results.slice(0, 3).reduce((total, result) => total + Number(result.meta.changes ?? 0), 0);
+    return c.json({ ok: true, deleted });
   });
 
   app.post(`${prefix}/ai-tasks/:stage/:taskId/retry`, async (c) => {
@@ -1888,6 +1992,7 @@ function registerApi(prefix: string) {
       job = { type: 'thumbnail', tenantId, thumbnailId: taskId };
     }
     if (!Number(updated.meta.changes ?? 0)) return c.json({ error: 'not_retryable', message: '任务状态已变化，请刷新后重试' }, 409);
+    await c.env.DB.prepare('DELETE FROM ai_task_log_hidden WHERE tenant_id = ? AND stage = ? AND task_id = ?').bind(tenantId, stage, taskId).run();
     await enqueueProductionJobs(c.env, c.executionCtx, [job]);
     return c.json({ data: { id: taskId, stage, status: 'QUEUED', queuedAt: timestamp } }, 202);
   });
@@ -1959,7 +2064,7 @@ function registerApi(prefix: string) {
     const { page, pageSize, sendStatus } = query.data; const offset = (page - 1) * pageSize;
     const statusFilter = sendStatus === 'sent' ? 'AND article.published_at IS NOT NULL' : sendStatus === 'pending' ? 'AND article.published_at IS NULL' : '';
     const orderBy = sendStatus === 'sent' ? 'article.published_at DESC' : 'article.created_at DESC';
-    const [articles, pendingRow, sentRow, templates, channels, lastPublished, intervalRow] = await Promise.all([
+    const [articles, pendingRow, sentRow, templates, channels, intervalRow] = await Promise.all([
       c.env.DB.prepare(`SELECT article.id, article.category_id, article.title, article.content, article.created_at, article.published_at,
         article.publish_status, article.assigned_channel_id, article.assigned_channel_name, article.assigned_channel_chat_id,
         article.publish_error, article.publish_attempt_count,
@@ -1970,15 +2075,14 @@ function registerApi(prefix: string) {
       c.env.DB.prepare(`SELECT COUNT(*) AS total FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists} AND article.published_at IS NOT NULL`).bind(categoryId, tenantId).first<{ total: number }>(),
       c.env.DB.prepare("SELECT details.label, details.url, templates.silent FROM template_buttons details INNER JOIN button_templates templates ON templates.id = details.template_id WHERE templates.category_id = ? AND templates.tenant_id = ? AND templates.status = 'ACTIVE' ORDER BY templates.updated_at DESC, details.sort_order ASC").bind(categoryBoundary.parent_id, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare("SELECT id, name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
-      c.env.DB.prepare('SELECT MAX(published_at) AS last_at FROM ai_articles WHERE category_id = ? AND tenant_id = ?').bind(categoryId, tenantId).first<{ last_at: string | null }>(),
-      c.env.DB.prepare('SELECT publish_interval_hours FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ publish_interval_hours: number }>(),
+      c.env.DB.prepare('SELECT publish_interval_hours, post_last_cycle_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ publish_interval_hours: number; post_last_cycle_at: string | null }>(),
     ]);
     const buttons: Array<{ label: string; url: string }> = [];
     for (const item of templates.results ?? []) buttons.push({ label: String(item.label), url: String(item.url) });
     const silent = (templates.results ?? []).some((item) => Number(item.silent) === 1);
     const targets = (channels.results ?? []).map((row) => ({ id: String(row.id), name: String(row.name), username: row.username ? String(row.username) : null, chatId: String(row.chat_id) }));
     const intervalHours = Number(intervalRow?.publish_interval_hours ?? 0);
-    const lastPublishedAt = lastPublished?.last_at ?? null;
+    const lastPublishedAt = intervalRow?.post_last_cycle_at ?? null;
     const pending = Number(pendingRow?.total ?? 0);
     const sent = Number(sentRow?.total ?? 0);
     return c.json({

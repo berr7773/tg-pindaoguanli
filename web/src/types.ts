@@ -245,7 +245,7 @@ export interface GenerationLog {
   createdAt: string;
 }
 
-export type AiTaskView = 'queue' | 'completed';
+export type AiTaskView = 'queue' | 'success' | 'failed';
 
 export interface AiTaskRecord {
   id: string;
