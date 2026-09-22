@@ -851,8 +851,16 @@ async function recoverPendingThumbnailPolls(env: Env) {
   }
   const result = await env.DB.prepare("SELECT id, tenant_id FROM ai_thumbnails WHERE status = 'RUNNING' AND provider_task_id IS NOT NULL AND (next_poll_at IS NULL OR next_poll_at <= ?) LIMIT 50")
     .bind(now()).all<{ id: string; tenant_id: string }>();
-  const jobs = (result.results ?? []).map((row): ThumbnailPollJob => ({ type: 'thumbnail-poll', tenantId: row.tenant_id, thumbnailId: row.id }));
-  if (jobs.length) await dispatchProductionJobs(env, jobs);
+  const rows = result.results ?? [];
+  for (let offset = 0; offset < rows.length; offset += 5) {
+    await Promise.all(rows.slice(offset, offset + 5).map(async (row) => {
+      try {
+        await processThumbnailPollJob(env, row.tenant_id, row.id);
+      } catch (error) {
+        await markUnexpectedJobFailure(env, { type: 'thumbnail-poll', tenantId: row.tenant_id, thumbnailId: row.id }, error);
+      }
+    }));
+  }
 }
 
 async function redispatchQueuedAiJobs(env: Env) {
