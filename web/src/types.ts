@@ -118,12 +118,32 @@ export interface AiSettings {
   thumbnailHeight: number;
   hasApiKey: boolean;
   updatedAt?: string;
+  keys: AiApiKey[];
+  summary: {
+    totalKeys: number;
+    activeKeys: number;
+    totalConcurrency: number;
+    runningCount: number;
+    queuedCount: number;
+  };
+}
+
+export interface AiApiKey {
+  id: string;
+  keyHint: string;
+  maxConcurrency: number;
+  runningCount: number;
+  availableConcurrency: number;
+  status: 'ACTIVE' | 'INACTIVE';
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type AiStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
 
 export interface AiJobState {
   status: AiStatus;
+  aiKeyId: string | null;
   attemptCount: number;
   errorMessage: string | null;
   startedAt: string | null;
@@ -223,4 +243,30 @@ export interface GenerationLog {
   itemName: string | null;
   message: string;
   createdAt: string;
+}
+
+export type AiTaskView = 'queue' | 'completed';
+
+export interface AiTaskRecord {
+  id: string;
+  categoryId: string;
+  categoryName: string;
+  stage: 'TITLE' | 'ARTICLE' | 'THUMBNAIL';
+  status: AiStatus;
+  itemName: string;
+  message: string | null;
+  aiKeyId: string | null;
+  aiKeyHint: string | null;
+  attemptCount: number;
+  queuePosition: number | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface AiTaskSummary {
+  queued: number;
+  running: number;
+  completed: number;
+  failed: number;
 }

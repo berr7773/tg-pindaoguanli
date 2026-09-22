@@ -1,16 +1,19 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Col, Form, Input, InputNumber, Row, Space, Tag, Typography } from 'antd';
-import type { AiSettings, UiTheme } from '../types';
+import { Button, Card, Col, Form, Input, InputNumber, Modal, Popconfirm, Row, Space, Statistic, Switch, Table, Tag, Typography } from 'antd';
+import { EditOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons';
+import type { AiApiKey, AiSettings, UiTheme } from '../types';
 import { uiThemePresets } from '../uiTheme';
 
 const { Text, Title } = Typography;
 const hexPattern = /^#[0-9a-fA-F]{6}$/;
 
 type AppearanceValues = UiTheme;
-type AiValues = { baseUrl: string; apiKey?: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number };
+type AiValues = { baseUrl: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number };
+type AiKeyValues = { apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' };
 
 type Props = {
-  canEdit: boolean;
+  canEditAppearance: boolean;
+  canEditAi: boolean;
   theme: UiTheme;
   aiSettings?: AiSettings;
   aiLoading?: boolean;
@@ -18,6 +21,9 @@ type Props = {
   onThemeChange: (theme: UiTheme) => void;
   onSaveAppearance: (theme: UiTheme) => void;
   onSaveAi: (values: AiValues) => void;
+  onCreateAiKey: (values: { apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
+  onUpdateAiKey: (keyId: string, values: { apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
+  onDeleteAiKey: (keyId: string) => Promise<void>;
 };
 
 function HexColorField({ value, onChange, disabled }: { value?: string; onChange?: (hex: string) => void; disabled?: boolean }) {
@@ -60,7 +66,8 @@ function readTheme(values: Partial<AppearanceValues>, fallback: UiTheme): UiThem
 }
 
 export default function SystemSettingsPanel({
-  canEdit,
+  canEditAppearance,
+  canEditAi,
   theme,
   aiSettings,
   aiLoading,
@@ -68,9 +75,16 @@ export default function SystemSettingsPanel({
   onThemeChange,
   onSaveAppearance,
   onSaveAi,
+  onCreateAiKey,
+  onUpdateAiKey,
+  onDeleteAiKey,
 }: Props) {
   const [appearanceForm] = Form.useForm<AppearanceValues>();
   const [aiForm] = Form.useForm<AiValues>();
+  const [keyForm] = Form.useForm<AiKeyValues>();
+  const [editingKey, setEditingKey] = useState<AiApiKey | null>(null);
+  const [keyModalOpen, setKeyModalOpen] = useState(false);
+  const [keySaving, setKeySaving] = useState(false);
 
   useEffect(() => {
     if (!aiSettings) return;
@@ -80,9 +94,28 @@ export default function SystemSettingsPanel({
       imageModel: aiSettings.imageModel,
       thumbnailWidth: aiSettings.thumbnailWidth,
       thumbnailHeight: aiSettings.thumbnailHeight,
-      apiKey: undefined,
     });
   }, [aiForm, aiSettings]);
+
+  function openKeyEditor(key?: AiApiKey) {
+    setEditingKey(key ?? null);
+    keyForm.resetFields();
+    keyForm.setFieldsValue({ apiKey: undefined, maxConcurrency: key?.maxConcurrency ?? 1, status: key?.status ?? 'ACTIVE' });
+    setKeyModalOpen(true);
+  }
+
+  async function submitKey() {
+    const values = await keyForm.validateFields();
+    if (!editingKey && !values.apiKey) return;
+    setKeySaving(true);
+    try {
+      if (editingKey) await onUpdateAiKey(editingKey.id, values);
+      else await onCreateAiKey({ apiKey: values.apiKey!, maxConcurrency: values.maxConcurrency, status: values.status });
+      setKeyModalOpen(false);
+    } finally {
+      setKeySaving(false);
+    }
+  }
 
   return (
     <div className="system-settings">
@@ -98,7 +131,7 @@ export default function SystemSettingsPanel({
           layout="vertical"
           className="system-settings-form"
           initialValues={theme}
-          disabled={!canEdit}
+          disabled={!canEditAppearance}
           onValuesChange={(_, values) => {
             const next = readTheme(values, theme);
             if (next) onThemeChange(next);
@@ -114,7 +147,7 @@ export default function SystemSettingsPanel({
                 type="button"
                 key={preset.name}
                 className="theme-preset"
-                disabled={!canEdit}
+                disabled={!canEditAppearance}
                 onClick={() => {
                   appearanceForm.setFieldsValue(preset.theme);
                   onThemeChange(preset.theme);
@@ -144,25 +177,21 @@ export default function SystemSettingsPanel({
               </Form.Item>
             </Col>
           </Row>
-          {canEdit && <Button type="primary" htmlType="submit" loading={appearanceSaving}>保存外观</Button>}
-          {!canEdit && <Text type="secondary">只有总控账号可以修改系统外观。</Text>}
+          {canEditAppearance && <Button type="primary" htmlType="submit" loading={appearanceSaving}>保存外观</Button>}
+          {!canEditAppearance && <Text type="secondary">只有总控账号可以修改系统外观。</Text>}
         </Form>
       </Card>
-      {canEdit && (
-        <Card className="workspace-card" bordered={false} loading={aiLoading}>
-          <div className="table-heading">
-            <div>
-              <Title level={5}>AI 与缩略图</Title>
-              <Text type="secondary">OpenAI 兼容接口；API Key 只保存在服务端，不会返回到浏览器。</Text>
-            </div>
-            <Tag color={aiSettings?.hasApiKey ? 'success' : 'warning'}>{aiSettings?.hasApiKey ? '已配置密钥' : '未配置密钥'}</Tag>
+      <Card className="workspace-card" bordered={false} loading={aiLoading}>
+        <div className="table-heading">
+          <div>
+            <Title level={5}>公共模型配置</Title>
+            <Text type="secondary">当前租户的所有 API Key 共用以下接口、模型和缩略图尺寸。</Text>
           </div>
-          <Form form={aiForm} layout="vertical" className="system-settings-form" onFinish={onSaveAi}>
+          <Tag color={aiSettings?.hasApiKey ? 'success' : 'warning'}>{aiSettings?.hasApiKey ? '已有可用 Key' : '暂无可用 Key'}</Tag>
+        </div>
+        <Form form={aiForm} layout="vertical" className="system-settings-form" disabled={!canEditAi} onFinish={onSaveAi}>
             <Form.Item name="baseUrl" label="OpenAI 兼容地址" rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }]}>
               <Input placeholder="https://example.com/compatible-mode/v1" />
-            </Form.Item>
-            <Form.Item name="apiKey" label="API Key" extra={aiSettings?.hasApiKey ? '已保存密钥；留空表示不修改' : '首次配置必须填写'}>
-              <Input.Password autoComplete="new-password" placeholder={aiSettings?.hasApiKey ? '留空保持现有密钥' : '请输入 API Key'} />
             </Form.Item>
             <Row gutter={16}>
               <Col span={12}>
@@ -191,12 +220,56 @@ export default function SystemSettingsPanel({
             <Text type="secondary">新生成的缩略图使用此尺寸。已有图片不会被重新处理。Qwen 图片模型建议总像素不低于 512×512。</Text>
             <div style={{ marginTop: 20 }}>
               <Space>
-                <Button type="primary" htmlType="submit" loading={aiLoading}>保存 AI 配置</Button>
+                <Button type="primary" htmlType="submit" loading={aiLoading}>保存公共配置</Button>
               </Space>
             </div>
-          </Form>
-        </Card>
-      )}
+        </Form>
+      </Card>
+      <Card className="workspace-card" bordered={false} loading={aiLoading}>
+        <div className="table-heading">
+          <div>
+            <Title level={5}>API Key 管理</Title>
+            <Text type="secondary">任务优先使用负载最低的 Key；密钥仅在服务端保存，页面只显示脱敏值。</Text>
+          </div>
+          {canEditAi && <Button type="primary" icon={<PlusOutlined />} onClick={() => openKeyEditor()}>新增 Key</Button>}
+        </div>
+        <Row gutter={[16, 16]} className="ai-key-summary">
+          <Col xs={12} md={5}><Statistic title="Key 总数" value={aiSettings?.summary.totalKeys ?? 0} /></Col>
+          <Col xs={12} md={5}><Statistic title="已启用" value={aiSettings?.summary.activeKeys ?? 0} /></Col>
+          <Col xs={12} md={5}><Statistic title="总并发" value={aiSettings?.summary.totalConcurrency ?? 0} /></Col>
+          <Col xs={12} md={5}><Statistic title="运行中" value={aiSettings?.summary.runningCount ?? 0} /></Col>
+          <Col xs={12} md={4}><Statistic title="排队中" value={aiSettings?.summary.queuedCount ?? 0} /></Col>
+        </Row>
+        <Table<AiApiKey>
+          rowKey="id"
+          size="small"
+          pagination={false}
+          dataSource={aiSettings?.keys ?? []}
+          locale={{ emptyText: '还没有 API Key' }}
+          columns={[
+            { title: 'API Key', dataIndex: 'keyHint', key: 'keyHint' },
+            { title: '并发上限', dataIndex: 'maxConcurrency', key: 'maxConcurrency', width: 110 },
+            { title: '运行中', dataIndex: 'runningCount', key: 'runningCount', width: 90 },
+            { title: '剩余额度', dataIndex: 'availableConcurrency', key: 'availableConcurrency', width: 100 },
+            { title: '状态', dataIndex: 'status', key: 'status', width: 100, render: (status: AiApiKey['status']) => <Tag color={status === 'ACTIVE' ? 'success' : 'default'}>{status === 'ACTIVE' ? '启用' : '停用'}</Tag> },
+            { title: '接收任务', key: 'toggle', width: 100, render: (_, key) => <Switch size="small" checked={key.status === 'ACTIVE'} disabled={!canEditAi} onChange={(checked) => void onUpdateAiKey(key.id, { maxConcurrency: key.maxConcurrency, status: checked ? 'ACTIVE' : 'INACTIVE' }).catch(() => undefined)} /> },
+            { title: '操作', key: 'actions', width: 120, render: (_, key) => <Space size={0}><Button type="text" icon={<EditOutlined />} disabled={!canEditAi} onClick={() => openKeyEditor(key)} /><Popconfirm title="删除这个 API Key？" description={key.runningCount > 0 ? '该 Key 仍有运行任务，暂时不能删除。' : '删除后不可恢复，历史任务仍保留脱敏记录。'} okText="删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={key.runningCount > 0} onConfirm={() => onDeleteAiKey(key.id).catch(() => undefined)}><Button type="text" danger icon={<DeleteOutlined />} disabled={!canEditAi || key.runningCount > 0} /></Popconfirm></Space> },
+          ]}
+        />
+      </Card>
+      <Modal title={editingKey ? '编辑 API Key' : '新增 API Key'} open={keyModalOpen} okText="保存" cancelText="取消" confirmLoading={keySaving} onOk={() => void submitKey()} onCancel={() => setKeyModalOpen(false)} destroyOnHidden forceRender>
+        <Form form={keyForm} layout="vertical" initialValues={{ maxConcurrency: 1, status: 'ACTIVE' }}>
+          <Form.Item name="apiKey" label="API Key" extra={editingKey ? `当前：${editingKey.keyHint}；留空表示不更换` : undefined} rules={editingKey ? [] : [{ required: true, message: '请输入 API Key' }]}>
+            <Input.Password autoComplete="new-password" placeholder={editingKey ? '留空保持现有密钥' : '请输入 API Key'} />
+          </Form.Item>
+          <Form.Item name="maxConcurrency" label="最大并发数" rules={[{ required: true, message: '请输入并发数' }]}>
+            <InputNumber min={1} max={100} precision={0} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item name="status" label="启用状态" valuePropName="checked" getValueFromEvent={(checked: boolean) => checked ? 'ACTIVE' : 'INACTIVE'} getValueProps={(value: AiKeyValues['status']) => ({ checked: value === 'ACTIVE' })}>
+            <Switch checkedChildren="启用" unCheckedChildren="停用" />
+          </Form.Item>
+        </Form>
+      </Modal>
     </div>
   );
 }

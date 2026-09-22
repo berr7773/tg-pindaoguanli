@@ -1,4 +1,4 @@
-import type { AdPoolSettings, AdPost, AiArticle, AiSettings, AiThumbnail, AiTitle, AiWorkspace, Category, ChannelAdminPermissions, ComposedPost, CurrentUser, GenerationLog, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
+import type { AdPoolSettings, AdPost, AiApiKey, AiArticle, AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, AiThumbnail, AiTitle, AiWorkspace, Category, ChannelAdminPermissions, ComposedPost, CurrentUser, GenerationLog, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
 
 let activeTenantId = localStorage.getItem('tg-active-tenant') || 'default';
 const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -71,8 +71,22 @@ export async function getAiSettings(): Promise<AiSettings> {
   return payload.data;
 }
 
-export async function saveAiSettings(input: { baseUrl: string; apiKey?: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }): Promise<void> {
+export async function saveAiSettings(input: { baseUrl: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }): Promise<void> {
   await request('/api/ai-settings', { method: 'PUT', body: JSON.stringify(input) });
+}
+
+export async function createAiApiKey(input: { apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
+  const payload = await request<{ data: AiApiKey }>('/api/ai-keys', { method: 'POST', body: JSON.stringify(input) });
+  return payload.data;
+}
+
+export async function updateAiApiKey(keyId: string, input: { apiKey?: string; maxConcurrency?: number; status?: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
+  const payload = await request<{ data: AiApiKey }>(`/api/ai-keys/${encodeURIComponent(keyId)}`, { method: 'PATCH', body: JSON.stringify(input) });
+  return payload.data;
+}
+
+export async function deleteAiApiKey(keyId: string): Promise<void> {
+  await request(`/api/ai-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' });
 }
 
 export async function getUiSettings(): Promise<UiTheme> {
@@ -100,14 +114,26 @@ export async function retryAiTitle(categoryId: string, titleId: string): Promise
   return payload.data;
 }
 
+const AI_GENERATION_BATCH_SIZE = 20;
+
 export async function generateArticles(categoryId: string, titleIds: string[]): Promise<AiArticle[]> {
-  const payload = await request<{ data: AiArticle[] }>(`/api/categories/${encodeURIComponent(categoryId)}/ai/articles`, { method: 'POST', body: JSON.stringify({ titleIds }) });
-  return payload.data;
+  const articles: AiArticle[] = [];
+  for (let offset = 0; offset < titleIds.length; offset += AI_GENERATION_BATCH_SIZE) {
+    const batch = titleIds.slice(offset, offset + AI_GENERATION_BATCH_SIZE);
+    const payload = await request<{ data: AiArticle[] }>(`/api/categories/${encodeURIComponent(categoryId)}/ai/articles`, { method: 'POST', body: JSON.stringify({ titleIds: batch }) });
+    articles.push(...payload.data);
+  }
+  return articles;
 }
 
 export async function generateThumbnails(categoryId: string, articleIds: string[]): Promise<AiThumbnail[]> {
-  const payload = await request<{ data: AiThumbnail[] }>(`/api/categories/${encodeURIComponent(categoryId)}/ai/thumbnails`, { method: 'POST', body: JSON.stringify({ articleIds }) });
-  return payload.data;
+  const thumbnails: AiThumbnail[] = [];
+  for (let offset = 0; offset < articleIds.length; offset += AI_GENERATION_BATCH_SIZE) {
+    const batch = articleIds.slice(offset, offset + AI_GENERATION_BATCH_SIZE);
+    const payload = await request<{ data: AiThumbnail[] }>(`/api/categories/${encodeURIComponent(categoryId)}/ai/thumbnails`, { method: 'POST', body: JSON.stringify({ articleIds: batch }) });
+    thumbnails.push(...payload.data);
+  }
+  return thumbnails;
 }
 
 export async function getCategories(): Promise<Category[]> {
@@ -166,6 +192,14 @@ export function describePublishResult(result: PublishResult) {
 
 export async function getGenerationLogs(page = 1, pageSize = 20): Promise<{ data: GenerationLog[]; pagination: { page: number; pageSize: number; total: number } }> {
   return request(`/api/generation-logs?page=${page}&pageSize=${pageSize}`);
+}
+
+export async function getAiTasks(view: AiTaskView, page = 1, pageSize = 20): Promise<{ data: AiTaskRecord[]; summary: AiTaskSummary; pagination: { page: number; pageSize: number; total: number } }> {
+  return request(`/api/ai-tasks?view=${view}&page=${page}&pageSize=${pageSize}`);
+}
+
+export async function retryAiTask(stage: AiTaskRecord['stage'], taskId: string): Promise<void> {
+  await request(`/api/ai-tasks/${stage}/${encodeURIComponent(taskId)}/retry`, { method: 'POST' });
 }
 
 export async function clearGenerationLogs(): Promise<{ ok: boolean; deleted: number }> {

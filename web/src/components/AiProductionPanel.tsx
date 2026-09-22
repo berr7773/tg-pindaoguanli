@@ -29,6 +29,15 @@ function isPendingAi(item: { status: string }) {
   return item.status === 'QUEUED' || item.status === 'RUNNING';
 }
 
+function titleTaskTime(item: AiTitle) {
+  const value = item.status === 'QUEUED'
+    ? item.createdAt
+    : item.status === 'RUNNING'
+      ? item.startedAt || item.createdAt
+      : item.finishedAt || item.updatedAt || item.createdAt;
+  return new Date(value).toLocaleString();
+}
+
 function aiStatusTag(status: string, doneLabel = '已完成', errorMessage?: string | null) {
   if (status === 'COMPLETED') return <Tag color="success">{doneLabel}</Tag>;
   if (status === 'FAILED') return <Tooltip title={errorMessage || '生成失败'}><Tag color="error">失败</Tag></Tooltip>;
@@ -313,6 +322,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   const unusedTitleColumns: ColumnsType<AiTitle> = [
     { title: '标题', dataIndex: 'title', key: 'title', render: (value: string) => <Text strong>{value}</Text> },
     { title: '主题', dataIndex: 'topic', key: 'topic', width: 160, render: (value: string) => <Tag color="blue">{value}</Tag> },
+    { title: '时间', key: 'time', width: 180, render: (_, item) => <Text type="secondary">{titleTaskTime(item)}</Text> },
     { title: '状态', key: 'status', width: 180, render: (_, item) => {
       if (item.status === 'FAILED') return <Space size={4}>{aiStatusTag(item.status, '已完成', item.errorMessage)}<Button type="link" size="small" loading={enqueueing} onClick={() => void retryTitle(item.id)}>重试标题</Button></Space>;
       if (item.status !== 'COMPLETED') return aiStatusTag(item.status, '已完成', item.errorMessage);
@@ -326,6 +336,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   const usedTitleColumns: ColumnsType<AiTitle> = [
     { title: '标题', dataIndex: 'title', key: 'title', render: (value: string) => <Text type="secondary">{value}</Text> },
     { title: '主题', dataIndex: 'topic', key: 'topic', width: 160, render: (value: string) => <Tag>{value}</Tag> },
+    { title: '时间', key: 'time', width: 180, render: (_, item) => <Text type="secondary">{titleTaskTime(item)}</Text> },
     { title: '内容', key: 'article', width: 130, render: () => <Tag color="default">已生成内容</Tag> },
   ];
   const unusedContentColumns: ColumnsType<AiArticle> = [
@@ -423,11 +434,11 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
               {titles.length > 0 && <Button type="link" onClick={() => goStep(1)}>下一步：写内容</Button>}
             </Space>
           </Form>
-          <Table className="ai-step-table" rowKey="id" size="small" columns={unusedTitleColumns} dataSource={openTitles} pagination={{ pageSize: 8 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有未使用的标题" /> }} />
+          <Table className="ai-step-table" rowKey="id" size="small" columns={unusedTitleColumns} dataSource={openTitles} pagination={{ pageSize: 8 }} scroll={{ x: 900 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有未使用的标题" /> }} />
           {usedTitles.length > 0 && (
             <div className="ai-used-block">
               <Text type="secondary">已使用（已生成内容，不可再勾选）</Text>
-              <Table className="ai-step-table" rowKey="id" size="small" columns={usedTitleColumns} dataSource={usedTitles} pagination={{ pageSize: 8 }} />
+              <Table className="ai-step-table" rowKey="id" size="small" columns={usedTitleColumns} dataSource={usedTitles} pagination={{ pageSize: 8 }} scroll={{ x: 820 }} />
             </div>
           )}
         </Card>
@@ -448,11 +459,11 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
             </Empty>
           ) : (
             <>
-              <Table rowKey="id" size="small" columns={unusedTitleColumns} dataSource={openTitles} rowSelection={{ selectedRowKeys: selectedTitleIds, onChange: (keys) => setSelectedTitleIds(keys.map(String)), getCheckboxProps: (item) => ({ disabled: !unusedTitles.some((title) => title.id === item.id) }) }} pagination={{ pageSize: 8 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未使用的标题已全部生成内容" /> }} />
+              <Table rowKey="id" size="small" columns={unusedTitleColumns} dataSource={openTitles} rowSelection={{ selectedRowKeys: selectedTitleIds, onChange: (keys) => setSelectedTitleIds(keys.map(String)), getCheckboxProps: (item) => ({ disabled: !unusedTitles.some((title) => title.id === item.id) }) }} pagination={{ pageSize: 8 }} scroll={{ x: 900 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未使用的标题已全部生成内容" /> }} />
               {usedTitles.length > 0 && (
                 <div className="ai-used-block">
                   <Text type="secondary">已使用（已生成内容，不可再勾选）</Text>
-                  <Table rowKey="id" size="small" columns={usedTitleColumns} dataSource={usedTitles} pagination={{ pageSize: 8 }} />
+                  <Table rowKey="id" size="small" columns={usedTitleColumns} dataSource={usedTitles} pagination={{ pageSize: 8 }} scroll={{ x: 820 }} />
                 </div>
               )}
             </>

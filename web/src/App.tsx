@@ -13,7 +13,6 @@ import {
   Layout,
   List,
   Modal,
-  Pagination,
   Popconfirm,
   Row,
   Select,
@@ -28,7 +27,6 @@ import {
 import {
   AppstoreOutlined,
   BellOutlined,
-  BookOutlined,
   DeleteOutlined,
   EditOutlined,
   FileSearchOutlined,
@@ -43,14 +41,15 @@ import {
   UserAddOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import { createUser, clearGenerationLogs, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAuthStatus, getCategories, getCurrentUser, getGenerationLogs, getUiSettings, getUsers, login, logout, publishAdPost, publishComposedPost, saveAiSettings, saveCategory, saveResource, saveUiSettings, setTenantId, setupAdmin, updateUser } from './api';
+import { createAiApiKey, createUser, deleteAiApiKey, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAiTasks, getAuthStatus, getCategories, getCurrentUser, getUiSettings, getUsers, login, logout, publishAdPost, publishComposedPost, retryAiTask, saveAiSettings, saveCategory, saveResource, saveUiSettings, setTenantId, setupAdmin, updateAiApiKey, updateUser } from './api';
+import AiTaskLogPanel from './components/AiTaskLogPanel';
 import BrandLogo from './components/BrandLogo';
 import CategoryTreeNav from './components/CategoryTreeNav';
 import { CategoryOverview, PrimaryCategoryWorkspace, SecondaryCategoryWorkspace } from './components/CategoryWorkspaces';
 import SystemSettingsPanel from './components/SystemSettingsPanel';
 import { resourceList, resourceMeta, resourceSummary, resourceTitle, statusTag } from './components/categoryDisplay';
 import { TelegramButtonGrid, TemplateSendPreview } from './components/TelegramButtonGrid';
-import type { AiSettings, ButtonTemplate, Category, Channel, ComposedPost, ContentFormat, CurrentUser, GenerationLog, ResourceStatus, ResourceType, Bot, UiTheme, UserAccount } from './types';
+import type { AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, ButtonTemplate, Category, Channel, ComposedPost, ContentFormat, CurrentUser, ResourceStatus, ResourceType, Bot, UiTheme, UserAccount } from './types';
 import { contentFormats, primaryPromptPlaceholder, secondaryPromptPlaceholder } from './contentPrompt';
 import { defaultUiTheme, sidebarCssVars } from './uiTheme';
 
@@ -105,12 +104,14 @@ export default function App() {
   const [savedUiTheme, setSavedUiTheme] = useState<UiTheme>(defaultUiTheme);
   const [uiTheme, setUiTheme] = useState<UiTheme>(defaultUiTheme);
   const [appearanceSaving, setAppearanceSaving] = useState(false);
-  const [generationLogs, setGenerationLogs] = useState<GenerationLog[]>([]);
+  const [aiTasks, setAiTasks] = useState<AiTaskRecord[]>([]);
+  const [aiTaskView, setAiTaskView] = useState<AiTaskView>('queue');
+  const [aiTaskSummary, setAiTaskSummary] = useState<AiTaskSummary>({ queued: 0, running: 0, completed: 0, failed: 0 });
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsPage, setLogsPage] = useState(1);
   const [logsPageSize, setLogsPageSize] = useState(20);
   const [logsTotal, setLogsTotal] = useState(0);
-  const [logsClearing, setLogsClearing] = useState(false);
+  const [retryingTaskId, setRetryingTaskId] = useState<string>();
   const [expandedPrimaryIds, setExpandedPrimaryIds] = useState<string[]>([]);
 
   const activeCategory = useMemo(() => categories.find((category) => category.id === activeCategoryId), [activeCategoryId, categories]);
@@ -205,6 +206,18 @@ export default function App() {
     if (activeMenu !== 'settings') setUiTheme(savedUiTheme);
   }, [activeMenu, savedUiTheme]);
 
+  useEffect(() => {
+    if (activeMenu !== 'generation-logs' || aiTaskView !== 'queue') return;
+    const timer = window.setInterval(() => {
+      void getAiTasks('queue', logsPage, logsPageSize).then((result) => {
+        setAiTasks(result.data);
+        setAiTaskSummary(result.summary);
+        setLogsTotal(result.pagination.total);
+      }).catch(() => undefined);
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [activeMenu, activeWorkspaceId, aiTaskView, logsPage, logsPageSize]);
+
   async function submitLogin() {
     const values = await loginForm.validateFields();
     setAuthSubmitting(true);
@@ -250,6 +263,8 @@ export default function App() {
     setTenantId(workspaceId);
     setPreviewPost(null);
     void refresh(undefined, true);
+    if (activeMenu === 'settings') void openSystemSettings();
+    if (activeMenu === 'generation-logs') void openGenerationTasks(aiTaskView, 1, logsPageSize);
   }
 
   function openCreateUser() {
@@ -314,7 +329,6 @@ export default function App() {
   async function openSystemSettings() {
     setActiveMenu('settings');
     setUiTheme(savedUiTheme);
-    if (!currentUser?.isSuperAdmin) return;
     setAiSettingsLoading(true);
     try {
       const settings = await getAiSettings();
@@ -334,34 +348,74 @@ export default function App() {
     finally { setAppearanceSaving(false); }
   }
 
-  async function submitAiSettings(values: { baseUrl: string; apiKey?: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }) {
+  async function submitAiSettings(values: { baseUrl: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }) {
     setAiSettingsLoading(true);
     try {
       await saveAiSettings(values);
-      message.success('阿里云 AI 配置已保存');
+      message.success('AI 公共配置已保存');
       const settings = await getAiSettings();
       setAiSettings(settings);
     } catch (error) { message.error(error instanceof Error ? error.message : 'AI 配置保存失败'); }
     finally { setAiSettingsLoading(false); }
   }
 
-  async function openGenerationLogs(page = 1, pageSize = logsPageSize) {
-    setActiveMenu('generation-logs'); setLogsLoading(true);
-    try { const result = await getGenerationLogs(page, pageSize); setGenerationLogs(result.data); setLogsPage(result.pagination.page); setLogsPageSize(result.pagination.pageSize); setLogsTotal(result.pagination.total); }
-    catch (error) { message.error(error instanceof Error ? error.message : '生成日志加载失败'); }
+  async function addAiKey(values: { apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+    try {
+      await createAiApiKey(values);
+      setAiSettings(await getAiSettings());
+      message.success('API Key 已添加');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : 'API Key 添加失败');
+      throw error;
+    }
+  }
+
+  async function editAiKey(keyId: string, values: { apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+    try {
+      await updateAiApiKey(keyId, values);
+      setAiSettings(await getAiSettings());
+      message.success('API Key 已更新');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : 'API Key 更新失败');
+      throw error;
+    }
+  }
+
+  async function removeAiKey(keyId: string) {
+    try {
+      await deleteAiApiKey(keyId);
+      setAiSettings(await getAiSettings());
+      message.success('API Key 已删除');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : 'API Key 删除失败');
+      throw error;
+    }
+  }
+
+  async function openGenerationTasks(view: AiTaskView = aiTaskView, page = 1, pageSize = logsPageSize) {
+    setActiveMenu('generation-logs'); setAiTaskView(view); setLogsLoading(true);
+    try {
+      const result = await getAiTasks(view, page, pageSize);
+      setAiTasks(result.data);
+      setAiTaskSummary(result.summary);
+      setLogsPage(result.pagination.page);
+      setLogsPageSize(result.pagination.pageSize);
+      setLogsTotal(result.pagination.total);
+    }
+    catch (error) { message.error(error instanceof Error ? error.message : 'AI 任务加载失败'); }
     finally { setLogsLoading(false); }
   }
 
-  async function clearLogs() {
-    setLogsClearing(true);
+  async function retryFailedTask(task: AiTaskRecord) {
+    setRetryingTaskId(task.id);
     try {
-      const result = await clearGenerationLogs();
-      message.success(result.deleted ? `已清空 ${result.deleted} 条日志` : '没有可清空的日志');
-      await openGenerationLogs(1, logsPageSize);
+      await retryAiTask(task.stage, task.id);
+      message.success('任务已重新加入队列');
+      await openGenerationTasks('queue', 1, logsPageSize);
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '清空日志失败');
+      message.error(error instanceof Error ? error.message : '任务重试失败');
     } finally {
-      setLogsClearing(false);
+      setRetryingTaskId(undefined);
     }
   }
 
@@ -581,7 +635,7 @@ export default function App() {
             <button
               type="button"
               className={`workspace-nav-item${activeMenu === 'generation-logs' ? ' active' : ''}`}
-              onClick={() => void openGenerationLogs()}
+              onClick={() => void openGenerationTasks('queue', 1, logsPageSize)}
             >
               <FileSearchOutlined />
               {!sidebarCollapsed && <span>生成日志</span>}
@@ -654,9 +708,10 @@ export default function App() {
         ) : activeMenu === 'users' ? <Card className="workspace-card tenant-management-card" bordered={false}>
           <div className="table-heading"><div><Title level={5}>用户列表</Title><Text type="secondary">每个用户使用自己的账号密码登录，并拥有完全隔离的数据</Text></div><Space><Tag color="purple">总控视图</Tag><Button type="primary" icon={<UserAddOutlined />} onClick={openCreateUser}>新建用户</Button></Space></div>
           <Table<UserAccount> rowKey="id" dataSource={users} pagination={false} columns={[{ title: '用户', key: 'user', render: (_, user) => <Space><span className="category-dot" style={{ background: user.workspaceId === activeWorkspaceId ? '#246bfe' : '#b7c0cf' }} /><div><Text strong>{user.displayName}</Text><div className="muted">@{user.username}</div></div>{user.workspaceId === activeWorkspaceId && <Tag color="blue">正在查看</Tag>}</Space> }, { title: '账号类型', key: 'type', render: (_, user) => <Tag color={user.isSuperAdmin ? 'purple' : 'default'}>{user.isSuperAdmin ? '总控' : '普通用户'}</Tag> }, { title: '状态', dataIndex: 'status', key: 'status', render: (value: string) => <Tag color={value === 'ACTIVE' ? 'success' : 'default'}>{value === 'ACTIVE' ? '启用' : '停用'}</Tag> }, { title: '操作', key: 'actions', render: (_, user) => <Space><Button type="link" icon={<EditOutlined />} onClick={() => openEditUser(user)}>编辑</Button><Button type="link" disabled={user.workspaceId === activeWorkspaceId} onClick={() => { switchWorkspace(user.workspaceId); setActiveMenu('categories'); }}>查看数据</Button><Popconfirm title={`永久删除用户“${user.displayName}”？`} description="该用户的账号、分类、全部资源和 AI 产物都会永久删除，无法恢复。" okText="永久删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => void removeUser(user)}><Button type="link" danger icon={<DeleteOutlined />} disabled={user.id === currentUser.id || user.isSuperAdmin}>删除</Button></Popconfirm></Space> }]} />
-        </Card> : activeMenu === 'generation-logs' ? <Card className="workspace-card" bordered={false}><div className="table-heading"><div><Title level={5}>AI 生成日志</Title><Text type="secondary">查看标题、内容和缩略图生成的成功与失败记录</Text></div><Space><Button icon={<BookOutlined />} loading={logsLoading} onClick={() => void openGenerationLogs(logsPage, logsPageSize)}>刷新</Button><Popconfirm title="清空当前空间的生成日志？" description="只删除本用户数据空间里的日志，不影响标题、文章和帖子。清空后无法恢复。" okText="清空" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => void clearLogs()}><Button danger icon={<DeleteOutlined />} disabled={logsTotal === 0} loading={logsClearing}>清空日志</Button></Popconfirm></Space></div><Table<GenerationLog> rowKey="id" loading={logsLoading} dataSource={generationLogs} pagination={false} columns={[{ title: '时间', dataIndex: 'createdAt', width: 190, render: (value: string) => new Date(value).toLocaleString() }, { title: '分类', dataIndex: 'categoryName', width: 150 }, { title: '类型', dataIndex: 'stage', width: 110, render: (value: string) => ({ TITLE: '标题', ARTICLE: '内容', THUMBNAIL: '缩略图' }[value] ?? value) }, { title: '状态', dataIndex: 'status', width: 100, render: (value: string) => <Tag color={value === 'SUCCESS' ? 'success' : 'error'}>{value === 'SUCCESS' ? '成功' : '失败'}</Tag> }, { title: '对象', dataIndex: 'itemName', ellipsis: true }, { title: '详情', dataIndex: 'message', ellipsis: true }]} /><Pagination style={{ marginTop: 20, textAlign: 'right' }} current={logsPage} pageSize={logsPageSize} total={logsTotal} showSizeChanger showTotal={(total) => `共 ${total} 条日志`} onChange={(page, pageSize) => void openGenerationLogs(page, pageSize)} /></Card> : (
+        </Card> : activeMenu === 'generation-logs' ? <AiTaskLogPanel view={aiTaskView} tasks={aiTasks} summary={aiTaskSummary} loading={logsLoading} retryingTaskId={retryingTaskId} page={logsPage} pageSize={logsPageSize} total={logsTotal} onViewChange={(view) => void openGenerationTasks(view, 1, logsPageSize)} onRefresh={() => void openGenerationTasks(aiTaskView, logsPage, logsPageSize)} onPageChange={(page, pageSize) => void openGenerationTasks(aiTaskView, page, pageSize)} onRetry={(task) => void retryFailedTask(task)} /> : (
           <SystemSettingsPanel
-            canEdit={currentUser.isSuperAdmin}
+            canEditAppearance={currentUser.isSuperAdmin}
+            canEditAi
             theme={uiTheme}
             aiSettings={aiSettings}
             aiLoading={aiSettingsLoading}
@@ -664,6 +719,9 @@ export default function App() {
             onThemeChange={setUiTheme}
             onSaveAppearance={(theme) => void submitAppearance(theme)}
             onSaveAi={(values) => void submitAiSettings(values)}
+            onCreateAiKey={addAiKey}
+            onUpdateAiKey={editAiKey}
+            onDeleteAiKey={removeAiKey}
           />
         )}
       </Content>

@@ -157,11 +157,60 @@ app.use('*', async (c, next) => {
 
 function now() { return new Date().toISOString(); }
 function newId(prefix: string) { return `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`; }
-type AiProviderSettings = { base_url: string; api_key: string; text_model: string; image_model: string; thumbnail_width: number; thumbnail_height: number };
-async function getAiSettings(env: Env) {
-  const settings = await env.DB.prepare("SELECT base_url, api_key, text_model, image_model, thumbnail_width, thumbnail_height FROM ai_provider_settings WHERE id = 'default'").first<AiProviderSettings>();
-  if (!settings?.api_key) throw new Error('请先在 AI 配置中填写阿里云 API Key');
+type AiCommonSettings = { base_url: string; text_model: string; image_model: string; thumbnail_width: number; thumbnail_height: number };
+type AiKeyLease = { id: string; api_key: string; max_concurrency: number; running_count: number };
+type AiRuntime = AiCommonSettings & { key_id: string; api_key: string };
+
+async function getTenantAiSettings(env: Env, tenantId: string) {
+  const settings = await env.DB.prepare('SELECT base_url, text_model, image_model, thumbnail_width, thumbnail_height FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
+    .bind(tenantId).first<AiCommonSettings>();
+  if (!settings?.base_url || !settings.text_model || !settings.image_model) throw new Error('请先完成当前租户的 AI 公共配置');
   return settings;
+}
+
+async function ensureTenantAiReady(env: Env, tenantId: string) {
+  await getTenantAiSettings(env, tenantId);
+  const key = await env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status = 'ACTIVE' AND api_key <> '' LIMIT 1")
+    .bind(tenantId).first<{ id: string }>();
+  if (!key) throw new Error('请先添加并启用 AI API Key');
+}
+
+function maskApiKey(apiKey: string) {
+  const suffix = apiKey.slice(-4);
+  const prefix = apiKey.includes('-') ? `${apiKey.split('-')[0]}-` : '';
+  return `${prefix}****${suffix}`;
+}
+
+async function reserveAiKey(env: Env, tenantId: string): Promise<AiKeyLease | null> {
+  const candidates = await env.DB.prepare(`SELECT id, api_key, max_concurrency, running_count
+    FROM ai_api_keys
+    WHERE tenant_id = ? AND status = 'ACTIVE' AND api_key <> '' AND running_count < max_concurrency
+    ORDER BY (running_count * 1.0 / max_concurrency) ASC,
+      CASE WHEN last_assigned_at IS NULL THEN 0 ELSE 1 END ASC,
+      last_assigned_at ASC, created_at ASC
+    LIMIT 100`).bind(tenantId).all<AiKeyLease>();
+  for (const key of candidates.results ?? []) {
+    const timestamp = now();
+    const claimed = await env.DB.prepare("UPDATE ai_api_keys SET running_count = running_count + 1, last_assigned_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'ACTIVE' AND running_count < max_concurrency")
+      .bind(timestamp, timestamp, key.id, tenantId).run();
+    if (Number(claimed.meta.changes ?? 0) > 0) return { ...key, running_count: key.running_count + 1 };
+  }
+  return null;
+}
+
+async function releaseAiKey(env: Env, tenantId: string, keyId: string) {
+  await env.DB.prepare('UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ?')
+    .bind(now(), keyId, tenantId).run();
+}
+
+async function loadAiRuntime(env: Env, tenantId: string, keyId: string): Promise<AiRuntime> {
+  const [settings, key] = await Promise.all([
+    getTenantAiSettings(env, tenantId),
+    env.DB.prepare("SELECT id, api_key FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' AND api_key <> '' LIMIT 1")
+      .bind(keyId, tenantId).first<{ id: string; api_key: string }>(),
+  ]);
+  if (!key) throw new Error('任务使用的 AI API Key 不存在');
+  return { ...settings, key_id: key.id, api_key: key.api_key };
 }
 function aiEndpoint(baseUrl: string, path: string) { return `${baseUrl.replace(/\/+$/, '')}/${path}`; }
 type ContentFormat = 'BRIEF' | 'STEPS' | 'PITFALLS' | 'COMPARE' | 'TROUBLESHOOT';
@@ -245,17 +294,16 @@ function parseTitleList(raw: string, count: number) {
 const AI_TEXT_TIMEOUT_MS = 2 * 60_000;
 const AI_TEXT_LEASE_MS = 4 * 60_000;
 
-async function aiText(env: Env, user: string, system = telegramSystemPrompt) {
-  const settings = await getAiSettings(env);
-  const disableThinking = /^qwen3\.[5-8]-(?:flash|plus|max)(?:-|$)/i.test(settings.text_model);
+async function aiText(runtime: AiRuntime, user: string, system = telegramSystemPrompt) {
+  const disableThinking = /^qwen3\.[5-8]-(?:flash|plus|max)(?:-|$)/i.test(runtime.text_model);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), AI_TEXT_TIMEOUT_MS);
   try {
-    const response = await fetch(aiEndpoint(settings.base_url, 'chat/completions'), {
+    const response = await fetch(aiEndpoint(runtime.base_url, 'chat/completions'), {
       method: 'POST',
-      headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${runtime.api_key}`, 'content-type': 'application/json' },
       body: JSON.stringify({
-        model: settings.text_model,
+        model: runtime.text_model,
         messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
         stream: false,
         ...(disableThinking ? { enable_thinking: false } : {}),
@@ -282,23 +330,23 @@ async function aiText(env: Env, user: string, system = telegramSystemPrompt) {
   }
 }
 
-async function generateTitleList(env: Env, ctx: PromptContext, topic: string, count: number, override?: string) {
+async function generateTitleList(runtime: AiRuntime, ctx: PromptContext, topic: string, count: number, override?: string) {
   const task = [
     `本期选题：${topic}`,
     override ? `本期覆盖（仅此批，不可放宽禁写）：${override}` : '',
     `请生成 ${count} 个不重复的中文标题，每个 18-32 字，带具体对象和结果，禁止「全面解析」「深度思考」和同构句式。只返回 JSON 字符串数组，不要 Markdown。`,
   ].filter(Boolean).join('\n');
-  return parseTitleList(await aiText(env, buildGenerationPrompt(ctx, task)), count);
+  return parseTitleList(await aiText(runtime, buildGenerationPrompt(ctx, task)), count);
 }
 
-async function generateArticleBody(env: Env, ctx: PromptContext, title: string, topic: string, override?: string) {
+async function generateArticleBody(runtime: AiRuntime, ctx: PromptContext, title: string, topic: string, override?: string) {
   const task = [
     `本期选题：${topic}`,
     `标题：${title}`,
     override ? `本期覆盖（仅此批，不可放宽禁写）：${override}` : '',
     '请写一篇可直接发到 Telegram 频道的正文，180-320 字。不要 Markdown。',
   ].filter(Boolean).join('\n');
-  const content = sanitizeTelegramText(await aiText(env, buildGenerationPrompt(ctx, task)));
+  const content = sanitizeTelegramText(await aiText(runtime, buildGenerationPrompt(ctx, task)));
   if (!content) throw new Error('阿里云文本模型返回了空内容');
   return content;
 }
@@ -333,27 +381,26 @@ function aliyunImageUrl(payload: AliyunImageTask) {
     ?? null;
 }
 
-async function submitAliyunImageTask(env: Env, prompt: string, width: number, height: number) {
-  const settings = await getAiSettings(env);
-  const qwenImage3 = /^qwen-image-3(?:\.|-|$)/i.test(settings.image_model);
-  const apiBase = aliyunApiBase(settings.base_url);
+async function submitAliyunImageTask(runtime: AiRuntime, prompt: string, width: number, height: number) {
+  const qwenImage3 = /^qwen-image-3(?:\.|-|$)/i.test(runtime.image_model);
+  const apiBase = aliyunApiBase(runtime.base_url);
   const endpoint = qwenImage3
     ? `${apiBase}/services/aigc/image-generation/generation`
     : `${apiBase}/services/aigc/text2image/image-synthesis`;
   const body = qwenImage3
     ? {
-        model: settings.image_model,
+        model: runtime.image_model,
         input: { messages: [{ role: 'user', content: [{ text: prompt }] }] },
         parameters: { prompt_extend: true, size: `${width}*${height}`, n: 1, watermark: false },
       }
     : {
-        model: settings.image_model,
+        model: runtime.image_model,
         input: { prompt },
         parameters: { size: `${width}*${height}`, n: 1 },
       };
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: { authorization: `Bearer ${settings.api_key}`, 'content-type': 'application/json', 'x-dashscope-async': 'enable' },
+    headers: { authorization: `Bearer ${runtime.api_key}`, 'content-type': 'application/json', 'x-dashscope-async': 'enable' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(30_000),
   });
@@ -367,10 +414,9 @@ async function submitAliyunImageTask(env: Env, prompt: string, width: number, he
   return { taskId, requestId: payload.request_id?.trim() || null, status: payload.output?.task_status ?? 'PENDING' };
 }
 
-async function queryAliyunImageTask(env: Env, taskId: string) {
-  const settings = await getAiSettings(env);
-  const response = await fetch(`${aliyunApiBase(settings.base_url)}/tasks/${encodeURIComponent(taskId)}`, {
-    headers: { authorization: `Bearer ${settings.api_key}` },
+async function queryAliyunImageTask(runtime: AiRuntime, taskId: string) {
+  const response = await fetch(`${aliyunApiBase(runtime.base_url)}/tasks/${encodeURIComponent(taskId)}`, {
+    headers: { authorization: `Bearer ${runtime.api_key}` },
     signal: AbortSignal.timeout(30_000),
   });
   const payload = await response.json().catch(() => ({})) as AliyunImageTask;
@@ -394,10 +440,12 @@ async function downloadGeneratedImage(url: string) {
 
 type ThumbnailJob = { type: 'thumbnail'; tenantId: string; thumbnailId: string };
 type ThumbnailPollJob = { type: 'thumbnail-poll'; tenantId: string; thumbnailId: string };
-type TitlesJob = { type: 'titles'; tenantId: string; categoryId: string; titleIds: string[] };
+type TitleJob = { type: 'title'; tenantId: string; categoryId: string; titleId: string };
+type LegacyTitlesJob = { type: 'titles'; tenantId: string; categoryId: string; titleIds: string[] };
 type ArticleJob = { type: 'article'; tenantId: string; articleId: string };
-type ProductionJob = ThumbnailJob | ThumbnailPollJob | TitlesJob | ArticleJob;
+type ProductionJob = ThumbnailJob | ThumbnailPollJob | TitleJob | LegacyTitlesJob | ArticleJob;
 type JobResult = 'done' | 'busy';
+type AiTaskTable = 'ai_titles' | 'ai_articles' | 'ai_thumbnails';
 
 const IMAGE_POLL_INTERVAL_SECONDS = 15;
 const IMAGE_POLL_LEASE_MS = 60_000;
@@ -407,15 +455,29 @@ const IMAGE_MAX_POLLS = Math.ceil(IMAGE_TASK_TIMEOUT_MS / (IMAGE_POLL_INTERVAL_S
 const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : String(error || fallback)).slice(0, 500);
 const futureIso = (milliseconds: number) => new Date(Date.now() + milliseconds).toISOString();
 
-async function claimQueued(env: Env, table: 'ai_titles' | 'ai_articles' | 'ai_thumbnails', id: string, tenantId: string) {
+async function claimQueued(env: Env, table: AiTaskTable, id: string, tenantId: string, keyId: string) {
   const timestamp = now();
-  const result = await env.DB.prepare(`UPDATE ${table} SET status = 'RUNNING', attempt_count = attempt_count + 1, error_message = NULL, started_at = ?, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'QUEUED'`).bind(timestamp, timestamp, id, tenantId).run();
+  const result = await env.DB.prepare(`UPDATE ${table} SET status = 'RUNNING', ai_key_id = ?, attempt_count = attempt_count + 1, error_message = NULL, started_at = ?, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'QUEUED'`)
+    .bind(keyId, timestamp, timestamp, id, tenantId).run();
   return Number(result.meta.changes ?? 0) > 0;
 }
 
-async function productionRowBusy(env: Env, table: 'ai_titles' | 'ai_articles' | 'ai_thumbnails', id: string, tenantId: string) {
+async function productionRowQueued(env: Env, table: AiTaskTable, id: string, tenantId: string) {
   const row = await env.DB.prepare(`SELECT status FROM ${table} WHERE id = ? AND tenant_id = ? LIMIT 1`).bind(id, tenantId).first<{ status: string }>();
-  return row?.status === 'QUEUED' || row?.status === 'RUNNING';
+  return row?.status === 'QUEUED';
+}
+
+async function finishAiTask(env: Env, table: AiTaskTable, id: string, tenantId: string, keyId: string, setClause: string, values: unknown[]) {
+  const timestamp = now();
+  const [release, updated] = await env.DB.batch([
+    env.DB.prepare(`UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ?
+      WHERE id = ? AND tenant_id = ? AND EXISTS (
+        SELECT 1 FROM ${table} WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ?
+      )`).bind(timestamp, keyId, tenantId, id, tenantId, keyId),
+    env.DB.prepare(`UPDATE ${table} SET ${setClause}, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ?`)
+      .bind(...values, timestamp, id, tenantId, keyId),
+  ]);
+  return Number(release.meta.changes ?? 0) > 0 && Number(updated.meta.changes ?? 0) > 0;
 }
 
 async function createArticleJobs(env: Env, tenantId: string, categoryId: string, titles: Array<{ id: string; title: string }>, autoThumbnail: boolean) {
@@ -457,56 +519,48 @@ async function createThumbnailJobs(env: Env, tenantId: string, categoryId: strin
     jobs.push({ type: 'thumbnail', tenantId, thumbnailId: id });
   }
   if (statements.length) await env.DB.batch(statements);
-  if (jobs.length) await dispatchNextThumbnailJob(env);
+  await enqueueProductionJobs(env, undefined, jobs);
   return jobs;
 }
 
 async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: string): Promise<JobResult> {
-  const active = await env.DB.prepare("SELECT id FROM ai_thumbnails WHERE status = 'RUNNING' AND id <> ? LIMIT 1")
-    .bind(thumbnailId).first<{ id: string }>();
-  if (active) return 'done';
-  const claimed = await claimQueued(env, 'ai_thumbnails', thumbnailId, tenantId);
-  if (!claimed) return (await productionRowBusy(env, 'ai_thumbnails', thumbnailId, tenantId)) ? 'busy' : 'done';
+  const lease = await reserveAiKey(env, tenantId);
+  if (!lease) return (await productionRowQueued(env, 'ai_thumbnails', thumbnailId, tenantId)) ? 'busy' : 'done';
+  const claimed = await claimQueued(env, 'ai_thumbnails', thumbnailId, tenantId, lease.id);
+  if (!claimed) {
+    await releaseAiKey(env, tenantId, lease.id);
+    return 'done';
+  }
   const row = await env.DB.prepare(`
-    SELECT t.id, t.category_id, t.article_title, t.provider_task_id, t.provider_status,
+    SELECT t.id, t.category_id, t.article_title,
       c.name AS category_name, p.name AS parent_name
     FROM ai_thumbnails t
     INNER JOIN categories c ON c.id = t.category_id AND c.tenant_id = t.tenant_id
     LEFT JOIN categories p ON p.id = c.parent_id AND p.tenant_id = t.tenant_id
     WHERE t.id = ? AND t.tenant_id = ?
     LIMIT 1
-  `).bind(thumbnailId, tenantId).first<{ id: string; category_id: string; article_title: string; provider_task_id: string | null; provider_status: string | null; category_name: string | null; parent_name: string | null }>();
-  if (!row) return 'done';
+  `).bind(thumbnailId, tenantId).first<{ id: string; category_id: string; article_title: string; category_name: string | null; parent_name: string | null }>();
+  if (!row) {
+    await finishAiTask(env, 'ai_thumbnails', thumbnailId, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL", ['任务关联的分类不存在，请检查后手动重试', now()]);
+    return 'done';
+  }
   try {
-    const resumeExistingTask = Boolean(row.provider_task_id && row.provider_status && !['FAILED', 'CANCELED', 'UNKNOWN'].includes(row.provider_status));
-    if (resumeExistingTask) {
-      const timestamp = now();
-      await env.DB.prepare("UPDATE ai_thumbnails SET next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
-        .bind(timestamp, timestamp, row.id, tenantId).run();
-      if (!(await dispatchProductionJob(env, { type: 'thumbnail-poll', tenantId, thumbnailId: row.id }))) {
-        throw new Error('图片状态查询队列不可用');
-      }
-      return 'done';
-    }
-    const settings = await getAiSettings(env);
+    const runtime = await loadAiRuntime(env, tenantId, lease.id);
     const domain = [row.parent_name, row.category_name].filter(Boolean).join(' / ');
-    const prompt = `Telegram 频道封面图，扁平、现代、少字。${domain ? `领域：${domain}。` : ''}文章标题：${row.article_title}。不要海报大字，不要水印。尺寸 ${settings.thumbnail_width}x${settings.thumbnail_height}`;
-    const task = await submitAliyunImageTask(env, prompt, settings.thumbnail_width, settings.thumbnail_height);
+    const prompt = `Telegram 频道封面图，扁平、现代、少字。${domain ? `领域：${domain}。` : ''}文章标题：${row.article_title}。不要海报大字，不要水印。尺寸 ${runtime.thumbnail_width}x${runtime.thumbnail_height}`;
+    const task = await submitAliyunImageTask(runtime, prompt, runtime.thumbnail_width, runtime.thumbnail_height);
     const timestamp = now();
     const nextPollAt = futureIso(IMAGE_POLL_INTERVAL_SECONDS * 1000);
-    await env.DB.prepare("UPDATE ai_thumbnails SET prompt = ?, provider_task_id = ?, provider_request_id = ?, provider_status = ?, provider_submitted_at = ?, poll_count = 0, next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
-      .bind(prompt, task.taskId, task.requestId, task.status, timestamp, nextPollAt, timestamp, row.id, tenantId).run();
+    await env.DB.prepare("UPDATE ai_thumbnails SET prompt = ?, provider_task_id = ?, provider_request_id = ?, provider_status = ?, provider_submitted_at = ?, provider_base_url = ?, provider_model = ?, poll_count = 0, next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
+      .bind(prompt, task.taskId, task.requestId, task.status, timestamp, runtime.base_url, runtime.image_model, nextPollAt, timestamp, row.id, tenantId).run();
     if (!(await dispatchProductionJob(env, { type: 'thumbnail-poll', tenantId, thumbnailId: row.id }, IMAGE_POLL_INTERVAL_SECONDS))) {
       throw new Error('图片状态查询队列不可用');
     }
   } catch (error) {
     const message = errorText(error, '缩略图任务提交失败');
     const timestamp = now();
-    await env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ?").bind(message, timestamp, timestamp, row.id, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'FAILED', row.article_title, message);
-    await dispatchNextThumbnailJob(env).catch((dispatchError) => {
-      console.error(JSON.stringify({ event: 'thumbnail_serial_dispatch_failed', tenantId, message: errorText(dispatchError, '下一张配图派发失败') }));
-    });
+    const updated = await finishAiTask(env, 'ai_thumbnails', row.id, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL", [message, timestamp]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'FAILED', row.article_title, message);
   }
   return 'done';
 }
@@ -516,15 +570,17 @@ async function processThumbnailPollJob(env: Env, tenantId: string, thumbnailId: 
   const claimed = await env.DB.prepare("UPDATE ai_thumbnails SET next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND provider_task_id IS NOT NULL AND (next_poll_at IS NULL OR next_poll_at <= ?)")
     .bind(futureIso(IMAGE_POLL_LEASE_MS), timestamp, thumbnailId, tenantId, timestamp).run();
   if (!Number(claimed.meta.changes ?? 0)) return 'done';
-  const row = await env.DB.prepare("SELECT id, category_id, article_title, provider_task_id, provider_submitted_at, poll_count FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' LIMIT 1")
-    .bind(thumbnailId, tenantId).first<{ id: string; category_id: string; article_title: string; provider_task_id: string; provider_submitted_at: string | null; poll_count: number }>();
-  if (!row?.provider_task_id) return 'done';
+  const row = await env.DB.prepare("SELECT id, category_id, article_title, ai_key_id, provider_task_id, provider_submitted_at, provider_base_url, provider_model, poll_count FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' LIMIT 1")
+    .bind(thumbnailId, tenantId).first<{ id: string; category_id: string; article_title: string; ai_key_id: string | null; provider_task_id: string; provider_submitted_at: string | null; provider_base_url: string | null; provider_model: string | null; poll_count: number }>();
+  if (!row?.provider_task_id || !row.ai_key_id) return 'done';
   try {
+    const currentRuntime = await loadAiRuntime(env, tenantId, row.ai_key_id);
+    const runtime = { ...currentRuntime, base_url: row.provider_base_url || currentRuntime.base_url, image_model: row.provider_model || currentRuntime.image_model };
     const submittedAt = Date.parse(row.provider_submitted_at ?? '');
     if ((Number.isFinite(submittedAt) && Date.now() - submittedAt > IMAGE_TASK_TIMEOUT_MS) || row.poll_count >= IMAGE_MAX_POLLS) {
       throw new Error('阿里云图片任务超过 20 分钟仍未完成');
     }
-    const result = await queryAliyunImageTask(env, row.provider_task_id);
+    const result = await queryAliyunImageTask(runtime, row.provider_task_id);
     const requestId = result.requestId || null;
     if (result.status === 'PENDING' || result.status === 'RUNNING') {
       const nextPollAt = futureIso(IMAGE_POLL_INTERVAL_SECONDS * 1000);
@@ -535,8 +591,6 @@ async function processThumbnailPollJob(env: Env, tenantId: string, thumbnailId: 
       }
       return 'done';
     }
-    await env.DB.prepare("UPDATE ai_thumbnails SET provider_status = ?, provider_request_id = COALESCE(?, provider_request_id), poll_count = poll_count + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
-      .bind(result.status, requestId, now(), row.id, tenantId).run();
     if (result.status !== 'SUCCEEDED') throw new Error(result.error || `阿里云图片任务状态：${result.status}`);
     if (!result.imageUrl) throw new Error('阿里云图片任务成功但没有返回图片地址');
     const image = await downloadGeneratedImage(result.imageUrl);
@@ -548,86 +602,80 @@ async function processThumbnailPollJob(env: Env, tenantId: string, thumbnailId: 
       assetUrl = `data:image/png;base64,${base64FromBuffer(image)}`;
     }
     const completedAt = now();
-    await env.DB.prepare("UPDATE ai_thumbnails SET status = 'COMPLETED', asset_url = ?, provider_status = 'SUCCEEDED', provider_request_id = COALESCE(?, provider_request_id), error_message = NULL, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ?")
-      .bind(assetUrl, requestId, completedAt, completedAt, row.id, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'SUCCESS', row.article_title, '阿里云图片任务完成并已保存');
-    await dispatchNextThumbnailJob(env).catch((dispatchError) => {
-      console.error(JSON.stringify({ event: 'thumbnail_serial_dispatch_failed', tenantId, message: errorText(dispatchError, '下一张配图派发失败') }));
-    });
+    const updated = await finishAiTask(env, 'ai_thumbnails', row.id, tenantId, row.ai_key_id, "status = 'COMPLETED', asset_url = ?, provider_status = 'SUCCEEDED', provider_request_id = COALESCE(?, provider_request_id), poll_count = poll_count + 1, error_message = NULL, finished_at = ?, next_poll_at = NULL", [assetUrl, requestId, completedAt]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'SUCCESS', row.article_title, '阿里云图片任务完成并已保存');
   } catch (error) {
     const message = errorText(error, '缩略图状态查询失败');
     const failedAt = now();
-    await env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
-      .bind(message, failedAt, failedAt, row.id, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'FAILED', row.article_title, message);
-    await dispatchNextThumbnailJob(env).catch((dispatchError) => {
-      console.error(JSON.stringify({ event: 'thumbnail_serial_dispatch_failed', tenantId, message: errorText(dispatchError, '下一张配图派发失败') }));
-    });
+    const updated = await finishAiTask(env, 'ai_thumbnails', row.id, tenantId, row.ai_key_id, "status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL", [message, failedAt]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'FAILED', row.article_title, message);
   }
   return 'done';
 }
 
-async function claimTitleBatch(env: Env, tenantId: string, titleIds: string[]) {
-  if (!titleIds.length) return [] as string[];
-  const claimed: string[] = [];
-  for (const id of titleIds) {
-    if (await claimQueued(env, 'ai_titles', id, tenantId)) claimed.push(id);
-  }
-  return claimed;
-}
-
-async function processTitlesJob(env: Env, tenantId: string, categoryId: string, titleIds: string[]): Promise<JobResult> {
-  const claimed = await claimTitleBatch(env, tenantId, titleIds);
-  if (!claimed.length) {
-    for (const id of titleIds) {
-      if (await productionRowBusy(env, 'ai_titles', id, tenantId)) return 'busy';
-    }
+async function processTitleJob(env: Env, tenantId: string, categoryId: string, titleId: string): Promise<JobResult> {
+  const lease = await reserveAiKey(env, tenantId);
+  if (!lease) return (await productionRowQueued(env, 'ai_titles', titleId, tenantId)) ? 'busy' : 'done';
+  const claimed = await claimQueued(env, 'ai_titles', titleId, tenantId, lease.id);
+  if (!claimed) {
+    await releaseAiKey(env, tenantId, lease.id);
     return 'done';
   }
-  const placeholders = claimed.map(() => '?').join(',');
-  const rows = await env.DB.prepare(`SELECT id, topic, instruction, auto_pipeline FROM ai_titles WHERE id IN (${placeholders}) AND tenant_id = ? AND category_id = ? ORDER BY created_at ASC`).bind(...claimed, tenantId, categoryId).all<{ id: string; topic: string; instruction: string | null; auto_pipeline: number }>();
-  const pending = rows.results ?? [];
-  if (!pending.length) return 'done';
-  const topic = pending[0]!.topic;
-  const override = pending[0]!.instruction?.trim() || undefined;
+  const row = await env.DB.prepare('SELECT id, topic, instruction, auto_pipeline FROM ai_titles WHERE id = ? AND tenant_id = ? AND category_id = ? LIMIT 1')
+    .bind(titleId, tenantId, categoryId).first<{ id: string; topic: string; instruction: string | null; auto_pipeline: number }>();
+  if (!row) {
+    await finishAiTask(env, 'ai_titles', titleId, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?", ['任务关联的分类不存在，请检查后手动重试', now()]);
+    return 'done';
+  }
   const ctx = await loadPromptContext(env.DB, categoryId, tenantId);
-  const timestamp = now();
   if (!ctx) {
     const message = '一级分类不存在或无权访问';
-    await env.DB.prepare(`UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id IN (${placeholders}) AND tenant_id = ?`).bind(message, timestamp, timestamp, ...claimed, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'FAILED', topic, message);
+    const failedAt = now();
+    const updated = await finishAiTask(env, 'ai_titles', row.id, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?", [message, failedAt]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'FAILED', row.topic, message);
     return 'done';
   }
   try {
-    const aiTitles = await generateTitleList(env, ctx, topic, claimed.length, override);
-    if (!aiTitles?.length || aiTitles.length < pending.length) throw new Error('阿里云文本模型返回的标题数量不足');
+    const runtime = await loadAiRuntime(env, tenantId, lease.id);
+    const override = row.instruction?.trim() || undefined;
+    const generated = await generateTitleList(runtime, ctx, row.topic, 1, override);
+    const title = generated?.[0];
+    if (!title) throw new Error('阿里云文本模型没有返回有效标题');
     const completedAt = now();
-    const statements = pending.map((row, index) => {
-      const title = aiTitles[index]!;
-      return env.DB.prepare("UPDATE ai_titles SET title = ?, status = 'COMPLETED', error_message = NULL, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?").bind(title, completedAt, completedAt, row.id, tenantId);
-    });
-    await env.DB.batch(statements);
-    await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'SUCCESS', topic, `成功生成 ${pending.length} 个标题`);
-    const pipelineTitles = pending.map((row, index) => ({ row, title: aiTitles[index]! })).filter((item) => item.row.auto_pipeline === 1).map((item) => ({ id: item.row.id, title: item.title }));
-    if (pipelineTitles.length) {
-      await createArticleJobs(env, tenantId, categoryId, pipelineTitles, true).catch(async (error) => {
-        const message = `后续正文任务创建失败：${errorText(error, '队列不可用')}`;
-        await writeGenerationLog(env.DB, tenantId, categoryId, 'ARTICLE', 'FAILED', topic, message);
-        console.error(JSON.stringify({ event: 'ai_pipeline_dispatch_failed', stage: 'ARTICLE', tenantId, categoryId, message }));
-      });
+    const updated = await finishAiTask(env, 'ai_titles', row.id, tenantId, lease.id, "title = ?, status = 'COMPLETED', error_message = NULL, finished_at = ?", [title, completedAt]);
+    if (updated) {
+      await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'SUCCESS', title, '标题生成成功');
+      if (row.auto_pipeline === 1) {
+        await createArticleJobs(env, tenantId, categoryId, [{ id: row.id, title }], true).catch(async (error) => {
+          const message = `后续正文任务创建失败：${errorText(error, '队列不可用')}`;
+          await writeGenerationLog(env.DB, tenantId, categoryId, 'ARTICLE', 'FAILED', title, message);
+          console.error(JSON.stringify({ event: 'ai_pipeline_dispatch_failed', stage: 'ARTICLE', tenantId, categoryId, message }));
+        });
+      }
     }
   } catch (error) {
     const message = errorText(error, '标题生成失败');
     const failedAt = now();
-    await env.DB.prepare(`UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id IN (${placeholders}) AND tenant_id = ?`).bind(message, failedAt, failedAt, ...claimed, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'FAILED', topic, message);
+    const updated = await finishAiTask(env, 'ai_titles', row.id, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?", [message, failedAt]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, categoryId, 'TITLE', 'FAILED', row.topic, message);
   }
   return 'done';
 }
 
+async function processLegacyTitlesJob(env: Env, tenantId: string, categoryId: string, titleIds: string[]): Promise<JobResult> {
+  const jobs = titleIds.map((titleId): TitleJob => ({ type: 'title', tenantId, categoryId, titleId }));
+  if (jobs.length) await dispatchProductionJobs(env, jobs);
+  return 'done';
+}
+
 async function processArticleJob(env: Env, tenantId: string, articleId: string): Promise<JobResult> {
-  const claimed = await claimQueued(env, 'ai_articles', articleId, tenantId);
-  if (!claimed) return (await productionRowBusy(env, 'ai_articles', articleId, tenantId)) ? 'busy' : 'done';
+  const lease = await reserveAiKey(env, tenantId);
+  if (!lease) return (await productionRowQueued(env, 'ai_articles', articleId, tenantId)) ? 'busy' : 'done';
+  const claimed = await claimQueued(env, 'ai_articles', articleId, tenantId, lease.id);
+  if (!claimed) {
+    await releaseAiKey(env, tenantId, lease.id);
+    return 'done';
+  }
   const row = await env.DB.prepare(`
     SELECT a.id, a.category_id, a.title, a.auto_thumbnail, t.topic, t.instruction
     FROM ai_articles a
@@ -635,22 +683,26 @@ async function processArticleJob(env: Env, tenantId: string, articleId: string):
     WHERE a.id = ? AND a.tenant_id = ?
     LIMIT 1
   `).bind(articleId, tenantId).first<{ id: string; category_id: string; title: string; auto_thumbnail: number; topic: string; instruction: string | null }>();
-  if (!row) return 'done';
+  if (!row) {
+    await finishAiTask(env, 'ai_articles', articleId, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?", ['任务关联的标题不存在，请检查后手动重试', now()]);
+    return 'done';
+  }
   const ctx = await loadPromptContext(env.DB, row.category_id, tenantId);
   const timestamp = now();
   if (!ctx) {
     const message = '一级分类不存在或无权访问';
-    await env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?").bind(message, timestamp, timestamp, row.id, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'FAILED', row.title, message);
+    const updated = await finishAiTask(env, 'ai_articles', row.id, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?", [message, timestamp]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'FAILED', row.title, message);
     return 'done';
   }
   try {
+    const runtime = await loadAiRuntime(env, tenantId, lease.id);
     const override = row.instruction?.trim() || undefined;
-    const content = await generateArticleBody(env, ctx, row.title, row.topic, override);
+    const content = await generateArticleBody(runtime, ctx, row.title, row.topic, override);
     const completedAt = now();
-    await env.DB.prepare("UPDATE ai_articles SET content = ?, status = 'COMPLETED', error_message = NULL, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?").bind(content, completedAt, completedAt, row.id, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'SUCCESS', row.title, '文章生成成功');
-    if (row.auto_thumbnail === 1) {
+    const updated = await finishAiTask(env, 'ai_articles', row.id, tenantId, lease.id, "content = ?, status = 'COMPLETED', error_message = NULL, finished_at = ?", [content, completedAt]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'SUCCESS', row.title, '文章生成成功');
+    if (updated && row.auto_thumbnail === 1) {
       await createThumbnailJobs(env, tenantId, row.category_id, [{ id: row.id, title: row.title }]).catch(async (error) => {
         const message = `后续配图任务创建失败：${errorText(error, '队列不可用')}`;
         await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'FAILED', row.title, message);
@@ -660,15 +712,18 @@ async function processArticleJob(env: Env, tenantId: string, articleId: string):
   } catch (error) {
     const message = errorText(error, '文章生成失败');
     const failedAt = now();
-    await env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?").bind(message, failedAt, failedAt, row.id, tenantId).run();
-    await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'FAILED', row.title, message);
+    const updated = await finishAiTask(env, 'ai_articles', row.id, tenantId, lease.id, "status = 'FAILED', error_message = ?, finished_at = ?", [message, failedAt]);
+    if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'ARTICLE', 'FAILED', row.title, message);
   }
   return 'done';
 }
 
 async function runProductionJob(env: Env, job: ProductionJob): Promise<JobResult> {
+  if (job.type === 'title' && job.tenantId && job.categoryId && job.titleId) {
+    return processTitleJob(env, job.tenantId, job.categoryId, job.titleId);
+  }
   if (job.type === 'titles' && job.tenantId && job.categoryId && job.titleIds?.length) {
-    return processTitlesJob(env, job.tenantId, job.categoryId, job.titleIds);
+    return processLegacyTitlesJob(env, job.tenantId, job.categoryId, job.titleIds);
   }
   if (job.type === 'article' && job.tenantId && job.articleId) {
     return processArticleJob(env, job.tenantId, job.articleId);
@@ -694,18 +749,6 @@ async function dispatchProductionJobs(env: Env, jobs: ProductionJob[]) {
   return true;
 }
 
-async function dispatchNextThumbnailJob(env: Env) {
-  const active = await env.DB.prepare("SELECT id FROM ai_thumbnails WHERE status = 'RUNNING' LIMIT 1").first<{ id: string }>();
-  if (active) return false;
-  const next = await env.DB.prepare("SELECT id, tenant_id FROM ai_thumbnails WHERE status = 'QUEUED' ORDER BY created_at ASC, id ASC LIMIT 1")
-    .first<{ id: string; tenant_id: string }>();
-  if (!next) return false;
-  if (!(await dispatchProductionJob(env, { type: 'thumbnail', tenantId: next.tenant_id, thumbnailId: next.id }))) {
-    throw new Error('图片生成队列不可用');
-  }
-  return true;
-}
-
 async function enqueueProductionJobs(env: Env, _ctx: { waitUntil(promise: Promise<unknown>): void } | undefined, jobs: ProductionJob[]) {
   if (!jobs.length) return;
   try {
@@ -717,16 +760,34 @@ async function enqueueProductionJobs(env: Env, _ctx: { waitUntil(promise: Promis
   }
 }
 
+async function failUnexpectedTask(env: Env, table: AiTaskTable, id: string, tenantId: string, message: string, clearPoll = false) {
+  const row = await env.DB.prepare(`SELECT status, ai_key_id FROM ${table} WHERE id = ? AND tenant_id = ? LIMIT 1`)
+    .bind(id, tenantId).first<{ status: string; ai_key_id: string | null }>();
+  const timestamp = now();
+  if (row?.status === 'RUNNING' && row.ai_key_id) {
+    const pollClause = clearPoll ? ', next_poll_at = NULL' : '';
+    await finishAiTask(env, table, id, tenantId, row.ai_key_id, `status = 'FAILED', error_message = ?, finished_at = ?${pollClause}`, [message, timestamp]);
+    return;
+  }
+  if (row?.status === 'QUEUED') {
+    const pollClause = clearPoll ? ', next_poll_at = NULL' : '';
+    await env.DB.prepare(`UPDATE ${table} SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ?${pollClause} WHERE id = ? AND tenant_id = ? AND status = 'QUEUED'`)
+      .bind(message, timestamp, timestamp, id, tenantId).run();
+  }
+}
+
 async function markUnexpectedJobFailure(env: Env, job: ProductionJob, error: unknown) {
   const message = errorText(error, '后台任务执行失败');
   const timestamp = now();
   if (job.type === 'titles') {
     const placeholders = job.titleIds.map(() => '?').join(',');
-    if (placeholders) await env.DB.prepare(`UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id IN (${placeholders}) AND tenant_id = ? AND status IN ('QUEUED', 'RUNNING')`).bind(message, timestamp, timestamp, ...job.titleIds, job.tenantId).run();
+    if (placeholders) await env.DB.prepare(`UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id IN (${placeholders}) AND tenant_id = ? AND status = 'QUEUED'`).bind(message, timestamp, timestamp, ...job.titleIds, job.tenantId).run();
+  } else if (job.type === 'title') {
+    await failUnexpectedTask(env, 'ai_titles', job.titleId, job.tenantId, message);
   } else if (job.type === 'article') {
-    await env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status IN ('QUEUED', 'RUNNING')").bind(message, timestamp, timestamp, job.articleId, job.tenantId).run();
+    await failUnexpectedTask(env, 'ai_articles', job.articleId, job.tenantId, message);
   } else {
-    await env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status IN ('QUEUED', 'RUNNING')").bind(message, timestamp, timestamp, job.thumbnailId, job.tenantId).run();
+    await failUnexpectedTask(env, 'ai_thumbnails', job.thumbnailId, job.tenantId, message, true);
   }
   console.error(JSON.stringify({ event: 'ai_job_failed', type: job.type, tenantId: job.tenantId, message }));
 }
@@ -735,15 +796,20 @@ async function recoverStaleTextJobs(env: Env) {
   const staleBefore = new Date(Date.now() - AI_TEXT_LEASE_MS).toISOString();
   const message = 'AI 任务执行超时或 Worker 中断，请手动重试';
   const [titles, articles] = await Promise.all([
-    env.DB.prepare("SELECT id, tenant_id, category_id, topic, title FROM ai_titles WHERE status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?) ORDER BY created_at ASC LIMIT 100")
-      .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; topic: string; title: string }>(),
-    env.DB.prepare("SELECT id, tenant_id, category_id, title FROM ai_articles WHERE status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?) ORDER BY created_at ASC LIMIT 100")
-      .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; title: string }>(),
+    env.DB.prepare("SELECT id, tenant_id, category_id, topic, title, ai_key_id FROM ai_titles WHERE status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?) ORDER BY created_at ASC LIMIT 100")
+      .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; topic: string; title: string; ai_key_id: string | null }>(),
+    env.DB.prepare("SELECT id, tenant_id, category_id, title, ai_key_id FROM ai_articles WHERE status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?) ORDER BY created_at ASC LIMIT 100")
+      .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; title: string; ai_key_id: string | null }>(),
   ]);
   for (const row of titles.results ?? []) {
     const timestamp = now();
-    const updated = await env.DB.prepare("UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
-      .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore).run();
+    const statements = [] as D1PreparedStatement[];
+    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_titles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
+      .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id, staleBefore));
+    statements.push(env.DB.prepare("UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
+      .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore));
+    const results = await env.DB.batch(statements);
+    const updated = results.at(-1)!;
     if (Number(updated.meta.changes ?? 0) > 0) {
       await writeGenerationLog(env.DB, row.tenant_id, row.category_id, 'TITLE', 'FAILED', row.title || row.topic, message);
       console.warn(JSON.stringify({ event: 'ai_stale_job_recovered', type: 'titles', tenantId: row.tenant_id, id: row.id }));
@@ -751,8 +817,13 @@ async function recoverStaleTextJobs(env: Env) {
   }
   for (const row of articles.results ?? []) {
     const timestamp = now();
-    const updated = await env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
-      .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore).run();
+    const statements = [] as D1PreparedStatement[];
+    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_articles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
+      .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id, staleBefore));
+    statements.push(env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
+      .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore));
+    const results = await env.DB.batch(statements);
+    const updated = results.at(-1)!;
     if (Number(updated.meta.changes ?? 0) > 0) {
       await writeGenerationLog(env.DB, row.tenant_id, row.category_id, 'ARTICLE', 'FAILED', row.title, message);
       console.warn(JSON.stringify({ event: 'ai_stale_job_recovered', type: 'article', tenantId: row.tenant_id, id: row.id }));
@@ -762,13 +833,18 @@ async function recoverStaleTextJobs(env: Env) {
 
 async function recoverPendingThumbnailPolls(env: Env) {
   const staleBefore = new Date(Date.now() - IMAGE_SUBMIT_LEASE_MS).toISOString();
-  const stale = await env.DB.prepare("SELECT id, tenant_id, category_id, article_title FROM ai_thumbnails WHERE status = 'RUNNING' AND provider_task_id IS NULL AND started_at IS NOT NULL AND started_at <= ? LIMIT 50")
-    .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; article_title: string }>();
+  const stale = await env.DB.prepare("SELECT id, tenant_id, category_id, article_title, ai_key_id FROM ai_thumbnails WHERE status = 'RUNNING' AND provider_task_id IS NULL AND started_at IS NOT NULL AND started_at <= ? LIMIT 50")
+    .bind(staleBefore).all<{ id: string; tenant_id: string; category_id: string; article_title: string; ai_key_id: string | null }>();
   for (const row of stale.results ?? []) {
     const timestamp = now();
     const message = '图片任务提交中断，请手动重试';
-    const updated = await env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND provider_task_id IS NULL")
-      .bind(message, timestamp, timestamp, row.id, row.tenant_id).run();
+    const statements = [] as D1PreparedStatement[];
+    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND provider_task_id IS NULL)")
+      .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id));
+    statements.push(env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND provider_task_id IS NULL")
+      .bind(message, timestamp, timestamp, row.id, row.tenant_id));
+    const results = await env.DB.batch(statements);
+    const updated = results.at(-1)!;
     if (Number(updated.meta.changes ?? 0) > 0) {
       await writeGenerationLog(env.DB, row.tenant_id, row.category_id, 'THUMBNAIL', 'FAILED', row.article_title, message);
     }
@@ -777,18 +853,32 @@ async function recoverPendingThumbnailPolls(env: Env) {
     .bind(now()).all<{ id: string; tenant_id: string }>();
   const jobs = (result.results ?? []).map((row): ThumbnailPollJob => ({ type: 'thumbnail-poll', tenantId: row.tenant_id, thumbnailId: row.id }));
   if (jobs.length) await dispatchProductionJobs(env, jobs);
-  await dispatchNextThumbnailJob(env);
+}
+
+async function redispatchQueuedAiJobs(env: Env) {
+  const [titles, articles, thumbnails] = await Promise.all([
+    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys key WHERE key.tenant_id = task.tenant_id AND key.status = 'ACTIVE' AND key.api_key <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys key WHERE key.tenant_id = task.tenant_id AND key.status = 'ACTIVE' AND key.api_key <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys key WHERE key.tenant_id = task.tenant_id AND key.status = 'ACTIVE' AND key.api_key <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+  ]);
+  const jobs: ProductionJob[] = [
+    ...(titles.results ?? []).map((row): TitleJob => ({ type: 'title', tenantId: row.tenant_id, categoryId: row.category_id, titleId: row.id })),
+    ...(articles.results ?? []).map((row): ArticleJob => ({ type: 'article', tenantId: row.tenant_id, articleId: row.id })),
+    ...(thumbnails.results ?? []).map((row): ThumbnailJob => ({ type: 'thumbnail', tenantId: row.tenant_id, thumbnailId: row.id })),
+  ];
+  if (jobs.length) await dispatchProductionJobs(env, jobs);
 }
 
 async function handleProductionQueue(batch: MessageBatch<ProductionJob>, env: Env) {
   for (const message of batch.messages) {
     const job = message.body;
-    if (!job || (job.type !== 'titles' && job.type !== 'article' && job.type !== 'thumbnail' && job.type !== 'thumbnail-poll')) {
+    if (!job || (job.type !== 'title' && job.type !== 'titles' && job.type !== 'article' && job.type !== 'thumbnail' && job.type !== 'thumbnail-poll')) {
       message.ack();
       continue;
     }
     try {
-      await runProductionJob(env, job);
+      const result = await runProductionJob(env, job);
+      if (result === 'busy' && !(await dispatchProductionJob(env, job, 5))) throw new Error('AI 任务队列不可用');
     } catch (error) {
       await markUnexpectedJobFailure(env, job, error);
     }
@@ -805,6 +895,7 @@ function mapAiJobState(row: Record<string, unknown>) {
     status: String(row.status),
     attemptCount: Number(row.attempt_count ?? 0),
     errorMessage: row.error_message ? String(row.error_message) : null,
+    aiKeyId: row.ai_key_id ? String(row.ai_key_id) : null,
     startedAt: row.started_at ? String(row.started_at) : null,
     finishedAt: row.finished_at ? String(row.finished_at) : null,
     updatedAt: row.updated_at ? String(row.updated_at) : String(row.created_at),
@@ -1337,23 +1428,117 @@ function registerApi(prefix: string) {
   });
 
   app.get(`${prefix}/ai-settings`, async (c) => {
-    if (!c.get('isSuperAdmin')) return c.json({ error: 'forbidden', message: '只有总控账号可以查看 AI 配置' }, 403);
-    const settings = await c.env.DB.prepare("SELECT provider, base_url, text_model, image_model, thumbnail_width, thumbnail_height, length(api_key) > 0 AS has_api_key, updated_at FROM ai_provider_settings WHERE id = 'default'").first<Record<string, unknown>>();
-    return c.json({ data: settings ? { provider: String(settings.provider), baseUrl: String(settings.base_url), textModel: String(settings.text_model), imageModel: String(settings.image_model), thumbnailWidth: Number(settings.thumbnail_width), thumbnailHeight: Number(settings.thumbnail_height), hasApiKey: Boolean(settings.has_api_key), updatedAt: String(settings.updated_at) } : { provider: 'ALIYUN', baseUrl: '', textModel: '', imageModel: '', thumbnailWidth: 1200, thumbnailHeight: 675, hasApiKey: false } });
+    const tenantId = c.get('tenantId');
+    const [settings, keys, counts] = await Promise.all([
+      c.env.DB.prepare('SELECT provider, base_url, text_model, image_model, thumbnail_width, thumbnail_height, updated_at FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
+        .bind(tenantId).first<Record<string, unknown>>(),
+      c.env.DB.prepare("SELECT id, key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' ORDER BY created_at ASC")
+        .bind(tenantId).all<Record<string, unknown>>(),
+      c.env.DB.prepare(`SELECT
+        (SELECT COUNT(*) FROM ai_titles WHERE tenant_id = ? AND status = 'QUEUED') +
+        (SELECT COUNT(*) FROM ai_articles WHERE tenant_id = ? AND status = 'QUEUED') +
+        (SELECT COUNT(*) FROM ai_thumbnails WHERE tenant_id = ? AND status = 'QUEUED') AS queued_count,
+        (SELECT COUNT(*) FROM ai_titles WHERE tenant_id = ? AND status = 'RUNNING') +
+        (SELECT COUNT(*) FROM ai_articles WHERE tenant_id = ? AND status = 'RUNNING') +
+        (SELECT COUNT(*) FROM ai_thumbnails WHERE tenant_id = ? AND status = 'RUNNING') AS running_count`)
+        .bind(tenantId, tenantId, tenantId, tenantId, tenantId, tenantId).first<{ queued_count: number; running_count: number }>(),
+    ]);
+    const mappedKeys = (keys.results ?? []).map((row) => ({
+      id: String(row.id),
+      keyHint: String(row.key_hint),
+      maxConcurrency: Number(row.max_concurrency),
+      runningCount: Number(row.running_count),
+      availableConcurrency: Math.max(Number(row.max_concurrency) - Number(row.running_count), 0),
+      status: String(row.status),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    }));
+    const activeKeys = mappedKeys.filter((key) => key.status === 'ACTIVE');
+    return c.json({ data: {
+      provider: settings ? String(settings.provider) : 'ALIYUN',
+      baseUrl: settings ? String(settings.base_url) : '',
+      textModel: settings ? String(settings.text_model) : '',
+      imageModel: settings ? String(settings.image_model) : '',
+      thumbnailWidth: settings ? Number(settings.thumbnail_width) : 1200,
+      thumbnailHeight: settings ? Number(settings.thumbnail_height) : 675,
+      hasApiKey: activeKeys.length > 0,
+      updatedAt: settings?.updated_at ? String(settings.updated_at) : undefined,
+      keys: mappedKeys,
+      summary: {
+        totalKeys: mappedKeys.length,
+        activeKeys: activeKeys.length,
+        totalConcurrency: activeKeys.reduce((total, key) => total + key.maxConcurrency, 0),
+        runningCount: Number(counts?.running_count ?? 0),
+        queuedCount: Number(counts?.queued_count ?? 0),
+      },
+    } });
   });
 
   app.put(`${prefix}/ai-settings`, async (c) => {
-    if (!c.get('isSuperAdmin')) return c.json({ error: 'forbidden', message: '只有总控账号可以修改 AI 配置' }, 403);
-    const parsed = z.object({ baseUrl: z.string().url().startsWith('https://').max(300), apiKey: z.string().min(10).max(500).optional(), textModel: z.string().trim().min(1).max(100), imageModel: z.string().trim().min(1).max(100), thumbnailWidth: z.number().int().min(256).max(4096), thumbnailHeight: z.number().int().min(256).max(4096) }).safeParse(await c.req.json().catch(() => null));
+    if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权修改当前租户的 AI 配置' }, 403);
+    const parsed = z.object({ baseUrl: z.string().url().startsWith('https://').max(300), textModel: z.string().trim().min(1).max(100), imageModel: z.string().trim().min(1).max(100), thumbnailWidth: z.number().int().min(256).max(4096), thumbnailHeight: z.number().int().min(256).max(4096) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: 'AI 配置格式不正确' }, 400);
-    const current = await c.env.DB.prepare("SELECT api_key FROM ai_provider_settings WHERE id = 'default'").first<{ api_key: string }>();
-    const apiKey = parsed.data.apiKey || current?.api_key;
-    if (!apiKey) return c.json({ error: 'api_key_required', message: '首次配置必须填写 API Key' }, 400);
-    await c.env.DB.prepare(`INSERT INTO ai_provider_settings (id, provider, base_url, api_key, text_model, image_model, thumbnail_width, thumbnail_height, updated_at)
-      VALUES ('default', 'ALIYUN', ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, api_key = excluded.api_key, text_model = excluded.text_model, image_model = excluded.image_model, thumbnail_width = excluded.thumbnail_width, thumbnail_height = excluded.thumbnail_height, updated_at = excluded.updated_at`)
-      .bind(parsed.data.baseUrl.replace(/\/+$/, ''), apiKey, parsed.data.textModel, parsed.data.imageModel, parsed.data.thumbnailWidth, parsed.data.thumbnailHeight, now()).run();
-    return c.json({ data: { saved: true, hasApiKey: true } });
+    const timestamp = now();
+    await c.env.DB.prepare(`INSERT INTO tenant_ai_settings (tenant_id, provider, base_url, text_model, image_model, thumbnail_width, thumbnail_height, created_at, updated_at)
+      VALUES (?, 'ALIYUN', ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tenant_id) DO UPDATE SET base_url = excluded.base_url, text_model = excluded.text_model, image_model = excluded.image_model, thumbnail_width = excluded.thumbnail_width, thumbnail_height = excluded.thumbnail_height, updated_at = excluded.updated_at`)
+      .bind(c.get('tenantId'), parsed.data.baseUrl.replace(/\/+$/, ''), parsed.data.textModel, parsed.data.imageModel, parsed.data.thumbnailWidth, parsed.data.thumbnailHeight, timestamp, timestamp).run();
+    return c.json({ data: { saved: true } });
+  });
+
+  app.post(`${prefix}/ai-keys`, async (c) => {
+    if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
+    const parsed = z.object({ apiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: 'API Key 或并发数格式不正确' }, 400);
+    const tenantId = c.get('tenantId');
+    const count = await c.env.DB.prepare("SELECT COUNT(*) AS total FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED'").bind(tenantId).first<{ total: number }>();
+    if (Number(count?.total ?? 0) >= 100) return c.json({ error: 'key_limit', message: '每个租户最多添加 100 个 API Key' }, 409);
+    const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND api_key = ? AND status <> 'DELETED' LIMIT 1").bind(tenantId, parsed.data.apiKey).first();
+    if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
+    const id = newId('aikey'); const timestamp = now(); const keyHint = maskApiKey(parsed.data.apiKey);
+    await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, api_key, key_hint, max_concurrency, running_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)")
+      .bind(id, tenantId, parsed.data.apiKey, keyHint, parsed.data.maxConcurrency, parsed.data.status, timestamp, timestamp).run();
+    return c.json({ data: { id, keyHint, maxConcurrency: parsed.data.maxConcurrency, runningCount: 0, availableConcurrency: parsed.data.maxConcurrency, status: parsed.data.status, createdAt: timestamp, updatedAt: timestamp } }, 201);
+  });
+
+  app.patch(`${prefix}/ai-keys/:keyId`, async (c) => {
+    if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
+    const parsed = z.object({ apiKey: z.string().trim().min(10).max(500).optional(), maxConcurrency: z.number().int().min(1).max(100).optional(), status: z.enum(['ACTIVE', 'INACTIVE']).optional() }).refine((input) => Object.keys(input).length > 0).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: 'API Key 更新内容不正确' }, 400);
+    const tenantId = c.get('tenantId'); const keyId = c.req.param('keyId');
+    const current = await c.env.DB.prepare("SELECT id, api_key, key_hint, max_concurrency, running_count, status, created_at FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
+      .bind(keyId, tenantId).first<Record<string, unknown>>();
+    if (!current) return c.json({ error: 'not_found', message: 'API Key 不存在' }, 404);
+    if (parsed.data.apiKey && Number(current.running_count) > 0) return c.json({ error: 'key_in_use', message: '该 API Key 仍有运行中的任务，暂时不能更换密钥' }, 409);
+    if (parsed.data.maxConcurrency !== undefined && parsed.data.maxConcurrency < Number(current.running_count)) {
+      return c.json({ error: 'concurrency_in_use', message: `并发上限不能低于当前运行数 ${Number(current.running_count)}` }, 409);
+    }
+    if (parsed.data.apiKey) {
+      const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND api_key = ? AND id <> ? AND status <> 'DELETED' LIMIT 1").bind(tenantId, parsed.data.apiKey, keyId).first();
+      if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
+    }
+    const apiKey = parsed.data.apiKey ?? String(current.api_key); const timestamp = now();
+    await c.env.DB.prepare('UPDATE ai_api_keys SET api_key = ?, key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+      .bind(apiKey, maskApiKey(apiKey), parsed.data.maxConcurrency ?? Number(current.max_concurrency), parsed.data.status ?? String(current.status), timestamp, keyId, tenantId).run();
+    const maxConcurrency = parsed.data.maxConcurrency ?? Number(current.max_concurrency);
+    const runningCount = Number(current.running_count);
+    return c.json({ data: { id: keyId, keyHint: maskApiKey(apiKey), maxConcurrency, runningCount, availableConcurrency: Math.max(maxConcurrency - runningCount, 0), status: parsed.data.status ?? String(current.status), createdAt: String(current.created_at), updatedAt: timestamp } });
+  });
+
+  app.delete(`${prefix}/ai-keys/:keyId`, async (c) => {
+    if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
+    const tenantId = c.get('tenantId'); const keyId = c.req.param('keyId');
+    const key = await c.env.DB.prepare("SELECT running_count FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1").bind(keyId, tenantId).first<{ running_count: number }>();
+    if (!key) return c.json({ error: 'not_found', message: 'API Key 不存在' }, 404);
+    const activeTasks = await c.env.DB.prepare(`SELECT
+      (SELECT COUNT(*) FROM ai_titles WHERE tenant_id = ? AND ai_key_id = ? AND status = 'RUNNING') +
+      (SELECT COUNT(*) FROM ai_articles WHERE tenant_id = ? AND ai_key_id = ? AND status = 'RUNNING') +
+      (SELECT COUNT(*) FROM ai_thumbnails WHERE tenant_id = ? AND ai_key_id = ? AND status = 'RUNNING') AS total`)
+      .bind(tenantId, keyId, tenantId, keyId, tenantId, keyId).first<{ total: number }>();
+    if (Number(key.running_count) > 0 || Number(activeTasks?.total ?? 0) > 0) return c.json({ error: 'key_in_use', message: '该 API Key 仍有运行中的任务，暂时不能删除' }, 409);
+    await c.env.DB.prepare("UPDATE ai_api_keys SET api_key = '', running_count = 0, status = 'DELETED', updated_at = ? WHERE id = ? AND tenant_id = ?")
+      .bind(now(), keyId, tenantId).run();
+    return c.json({ data: { id: keyId, deleted: true } });
   });
 
   const uiThemeSchema = z.object({
@@ -1584,6 +1769,127 @@ function registerApi(prefix: string) {
       c.env.DB.prepare('SELECT COUNT(*) AS total FROM generation_logs WHERE tenant_id = ?').bind(tenantId).first<{ total: number }>(),
     ]);
     return c.json({ data: (rows.results ?? []).map((row) => ({ id: String(row.id), categoryId: String(row.category_id), categoryName: String(row.category_name), stage: String(row.stage), status: String(row.status), itemName: row.item_name ? String(row.item_name) : null, message: String(row.message), createdAt: String(row.created_at) })), pagination: { page, pageSize, total: Number(total?.total ?? 0) } });
+  });
+
+  app.get(`${prefix}/ai-tasks`, async (c) => {
+    const tenantId = c.get('tenantId');
+    const parsed = z.object({
+      view: z.enum(['queue', 'completed']).default('queue'),
+      page: z.coerce.number().int().min(1).default(1),
+      pageSize: z.coerce.number().int().min(1).max(100).default(20),
+    }).safeParse(c.req.query());
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '任务筛选或分页参数不正确' }, 400);
+    const { view, page, pageSize } = parsed.data;
+    const offset = (page - 1) * pageSize;
+    const taskSource = `
+      SELECT task.id, task.category_id, category.name AS category_name, 'TITLE' AS stage,
+        task.status,
+        CASE WHEN task.status IN ('QUEUED', 'RUNNING') OR task.title LIKE '排队中 · %' THEN task.topic ELSE task.title END AS item_name,
+        task.error_message, task.ai_key_id, key.key_hint AS ai_key_hint, task.attempt_count,
+        task.created_at, task.started_at, task.finished_at, task.updated_at
+      FROM ai_titles task
+      INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
+      LEFT JOIN ai_api_keys key ON key.id = task.ai_key_id AND key.tenant_id = task.tenant_id
+      WHERE task.tenant_id = ?
+      UNION ALL
+      SELECT task.id, task.category_id, category.name AS category_name, 'ARTICLE' AS stage,
+        task.status, task.title AS item_name,
+        task.error_message, task.ai_key_id, key.key_hint AS ai_key_hint, task.attempt_count,
+        task.created_at, task.started_at, task.finished_at, task.updated_at
+      FROM ai_articles task
+      INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
+      LEFT JOIN ai_api_keys key ON key.id = task.ai_key_id AND key.tenant_id = task.tenant_id
+      WHERE task.tenant_id = ?
+      UNION ALL
+      SELECT task.id, task.category_id, category.name AS category_name, 'THUMBNAIL' AS stage,
+        task.status, task.article_title AS item_name,
+        task.error_message, task.ai_key_id, key.key_hint AS ai_key_hint, task.attempt_count,
+        task.created_at, task.started_at, task.finished_at, task.updated_at
+      FROM ai_thumbnails task
+      INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
+      LEFT JOIN ai_api_keys key ON key.id = task.ai_key_id AND key.tenant_id = task.tenant_id
+      WHERE task.tenant_id = ?`;
+    const statusFilter = view === 'queue' ? "status IN ('QUEUED', 'RUNNING')" : "status IN ('COMPLETED', 'FAILED')";
+    const orderBy = view === 'queue'
+      ? "CASE status WHEN 'RUNNING' THEN 0 ELSE 1 END ASC, created_at ASC, id ASC"
+      : 'COALESCE(finished_at, updated_at, created_at) DESC, id DESC';
+    const [rows, counts] = await Promise.all([
+      c.env.DB.prepare(`SELECT * FROM (${taskSource}) WHERE ${statusFilter} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
+        .bind(tenantId, tenantId, tenantId, pageSize, offset).all<Record<string, unknown>>(),
+      c.env.DB.prepare(`SELECT
+        SUM(CASE WHEN status = 'QUEUED' THEN 1 ELSE 0 END) AS queued,
+        SUM(CASE WHEN status = 'RUNNING' THEN 1 ELSE 0 END) AS running,
+        SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed,
+        SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed
+        FROM (
+          SELECT status FROM ai_titles WHERE tenant_id = ?
+          UNION ALL SELECT status FROM ai_articles WHERE tenant_id = ?
+          UNION ALL SELECT status FROM ai_thumbnails WHERE tenant_id = ?
+        )`).bind(tenantId, tenantId, tenantId).first<{ queued: number | null; running: number | null; completed: number | null; failed: number | null }>(),
+    ]);
+    const summary = {
+      queued: Number(counts?.queued ?? 0),
+      running: Number(counts?.running ?? 0),
+      completed: Number(counts?.completed ?? 0),
+      failed: Number(counts?.failed ?? 0),
+    };
+    const data = (rows.results ?? []).map((row, index) => ({
+      id: String(row.id),
+      categoryId: String(row.category_id),
+      categoryName: String(row.category_name),
+      stage: String(row.stage),
+      status: String(row.status),
+      itemName: String(row.item_name),
+      message: row.error_message ? String(row.error_message) : null,
+      aiKeyId: row.ai_key_id ? String(row.ai_key_id) : null,
+      aiKeyHint: row.ai_key_hint ? String(row.ai_key_hint) : null,
+      attemptCount: Number(row.attempt_count ?? 0),
+      queuePosition: view === 'queue' ? offset + index + 1 : null,
+      createdAt: String(row.created_at),
+      startedAt: row.started_at ? String(row.started_at) : null,
+      finishedAt: row.finished_at ? String(row.finished_at) : (view === 'completed' ? String(row.updated_at ?? row.created_at) : null),
+    }));
+    const total = view === 'queue' ? summary.queued + summary.running : summary.completed + summary.failed;
+    return c.json({ data, summary, pagination: { page, pageSize, total } });
+  });
+
+  app.post(`${prefix}/ai-tasks/:stage/:taskId/retry`, async (c) => {
+    const parsed = z.object({
+      stage: z.enum(['TITLE', 'ARTICLE', 'THUMBNAIL']),
+      taskId: z.string().min(1),
+    }).safeParse(c.req.param());
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '任务类型或任务 ID 不正确' }, 400);
+    const tenantId = c.get('tenantId');
+    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    const { stage, taskId } = parsed.data;
+    const timestamp = now();
+    let job: ProductionJob;
+    let updated: D1Result;
+    if (stage === 'TITLE') {
+      const row = await c.env.DB.prepare("SELECT category_id, topic FROM ai_titles WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1")
+        .bind(taskId, tenantId).first<{ category_id: string; topic: string }>();
+      if (!row) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
+      updated = await c.env.DB.prepare("UPDATE ai_titles SET title = ?, status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
+        .bind(`排队中 · ${row.topic}`, timestamp, taskId, tenantId).run();
+      job = { type: 'title', tenantId, categoryId: row.category_id, titleId: taskId };
+    } else if (stage === 'ARTICLE') {
+      const row = await c.env.DB.prepare("SELECT category_id FROM ai_articles WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1")
+        .bind(taskId, tenantId).first<{ category_id: string }>();
+      if (!row) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
+      updated = await c.env.DB.prepare("UPDATE ai_articles SET content = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
+        .bind(timestamp, taskId, tenantId).run();
+      job = { type: 'article', tenantId, articleId: taskId };
+    } else {
+      const row = await c.env.DB.prepare("SELECT category_id FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1")
+        .bind(taskId, tenantId).first<{ category_id: string }>();
+      if (!row) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
+      updated = await c.env.DB.prepare("UPDATE ai_thumbnails SET asset_url = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
+        .bind(timestamp, taskId, tenantId).run();
+      job = { type: 'thumbnail', tenantId, thumbnailId: taskId };
+    }
+    if (!Number(updated.meta.changes ?? 0)) return c.json({ error: 'not_retryable', message: '任务状态已变化，请刷新后重试' }, 409);
+    await enqueueProductionJobs(c.env, c.executionCtx, [job]);
+    return c.json({ data: { id: taskId, stage, status: 'QUEUED', queuedAt: timestamp } }, 202);
   });
 
   app.delete(`${prefix}/generation-logs`, async (c) => {
@@ -1862,6 +2168,7 @@ function registerApi(prefix: string) {
     if (!ctx) return c.json({ error: 'not_found', message: '一级分类不存在或无权访问' }, 404);
     const parsed = z.object({ topic: z.string().trim().min(1).max(160), count: z.number().int().min(1).max(20), instruction: z.string().trim().max(500).optional(), fullPipeline: z.boolean().optional().default(false) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请输入主题并设置 1-20 个标题', details: parsed.error.flatten() }, 400);
+    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const { topic, count, instruction, fullPipeline } = parsed.data; const timestamp = now(); const statements: D1PreparedStatement[] = [];
     const titles: Array<Record<string, unknown>> = [];
     const titleIds: string[] = [];
@@ -1873,7 +2180,7 @@ function registerApi(prefix: string) {
       titleIds.push(id);
     }
     await c.env.DB.batch(statements);
-    await enqueueProductionJobs(c.env, c.executionCtx, [{ type: 'titles', tenantId, categoryId, titleIds }]);
+    await enqueueProductionJobs(c.env, c.executionCtx, titleIds.map((titleId): TitleJob => ({ type: 'title', tenantId, categoryId, titleId })));
     return c.json({ data: titles.map(mapAiTitle), queued: titles.length }, 202);
   });
 
@@ -1883,7 +2190,8 @@ function registerApi(prefix: string) {
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '内容生产只属于二级分类' }, 409);
     const parsed = z.object({ titleIds: z.array(z.string().min(1)).min(1).max(20) }).safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择至少一个分类标题', details: parsed.error.flatten() }, 400);
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择 1-20 个分类标题', details: parsed.error.flatten() }, 400);
+    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const ids = [...new Set(parsed.data.titleIds)]; const placeholders = ids.map(() => '?').join(',');
     const result = await c.env.DB.prepare(`SELECT * FROM ai_titles WHERE id IN (${placeholders}) AND category_id = ? AND tenant_id = ?`).bind(...ids, categoryId, tenantId).all<Record<string, unknown>>();
     if ((result.results ?? []).length !== ids.length) return c.json({ error: 'category_boundary_violation', message: '标题不存在或不属于当前分类' }, 409);
@@ -1904,7 +2212,7 @@ function registerApi(prefix: string) {
       if (current?.status === 'COMPLETED' || current?.status === 'RUNNING' || current?.status === 'QUEUED') continue;
       const title = String(titleRow.title);
       if (current?.status === 'FAILED') {
-        statements.push(c.env.DB.prepare("UPDATE ai_articles SET status = 'QUEUED', content = '', error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(timestamp, current.id, tenantId));
+        statements.push(c.env.DB.prepare("UPDATE ai_articles SET status = 'QUEUED', ai_key_id = NULL, content = '', error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(timestamp, current.id, tenantId));
         articles.push({ id: current.id, category_id: categoryId, title_id: titleId, title, content: '', status: 'QUEUED', created_at: timestamp });
         jobs.push({ type: 'article', tenantId, articleId: current.id });
         continue;
@@ -1926,11 +2234,11 @@ function registerApi(prefix: string) {
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '内容生产只属于二级分类' }, 409);
     const parsed = z.object({ articleIds: z.array(z.string().min(1)).min(1).max(20) }).safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择至少一篇内容', details: parsed.error.flatten() }, 400);
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择 1-20 篇内容', details: parsed.error.flatten() }, 400);
+    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const ids = [...new Set(parsed.data.articleIds)]; const placeholders = ids.map(() => '?').join(',');
     const result = await c.env.DB.prepare(`SELECT * FROM ai_articles WHERE id IN (${placeholders}) AND category_id = ? AND tenant_id = ? AND status = 'COMPLETED'`).bind(...ids, categoryId, tenantId).all<Record<string, unknown>>();
     if ((result.results ?? []).length !== ids.length) return c.json({ error: 'category_boundary_violation', message: '内容不存在、未完成或不属于当前分类' }, 409);
-    await getAiSettings(c.env);
     const existing = await c.env.DB.prepare(`SELECT id, article_id, status, provider_task_id, provider_status FROM ai_thumbnails WHERE article_id IN (${placeholders}) AND tenant_id = ? ORDER BY created_at DESC`).bind(...ids, tenantId).all<{ id: string; article_id: string; status: string; provider_task_id: string | null; provider_status: string | null }>();
     const latest = new Map<string, { id: string; status: string; providerTaskId: string | null; providerStatus: string | null }>();
     for (const row of existing.results ?? []) {
@@ -1947,16 +2255,9 @@ function registerApi(prefix: string) {
       const articleTitle = String(articleRow.title);
       const prompt = `为文章《${articleTitle}》生成 Telegram 频道封面缩略图`;
       if (current?.status === 'FAILED') {
-        const resumeExistingTask = Boolean(current.providerTaskId && current.providerStatus && !['FAILED', 'CANCELED', 'UNKNOWN'].includes(current.providerStatus));
-        if (resumeExistingTask) {
-          statements.push(c.env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', error_message = NULL, started_at = NULL, finished_at = NULL, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(timestamp, current.id, tenantId));
-          thumbnails.push({ id: current.id, category_id: categoryId, article_id: articleId, article_title: articleTitle, prompt, asset_url: '', status: 'QUEUED', provider_status: current.providerStatus, created_at: timestamp });
-          jobs.push({ type: 'thumbnail', tenantId, thumbnailId: current.id });
-        } else {
-          statements.push(c.env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', prompt = ?, asset_url = '', error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(prompt, timestamp, current.id, tenantId));
-          thumbnails.push({ id: current.id, category_id: categoryId, article_id: articleId, article_title: articleTitle, prompt, asset_url: '', status: 'QUEUED', created_at: timestamp });
-          jobs.push({ type: 'thumbnail', tenantId, thumbnailId: current.id });
-        }
+        statements.push(c.env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', ai_key_id = NULL, prompt = ?, asset_url = '', error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(prompt, timestamp, current.id, tenantId));
+        thumbnails.push({ id: current.id, category_id: categoryId, article_id: articleId, article_title: articleTitle, prompt, asset_url: '', status: 'QUEUED', created_at: timestamp });
+        jobs.push({ type: 'thumbnail', tenantId, thumbnailId: current.id });
         continue;
       }
       const id = newId('thumb');
@@ -1965,7 +2266,7 @@ function registerApi(prefix: string) {
       jobs.push({ type: 'thumbnail', tenantId, thumbnailId: id });
     }
     if (statements.length) await c.env.DB.batch(statements);
-    if (jobs.length) await dispatchNextThumbnailJob(c.env);
+    await enqueueProductionJobs(c.env, c.executionCtx, jobs);
     if (!jobs.length) return c.json({ data: [], message: '没有需要生成的配图' });
     return c.json({ data: thumbnails.map(mapAiThumbnail) }, 202);
   });
@@ -1974,9 +2275,10 @@ function registerApi(prefix: string) {
     const categoryId = c.req.param('categoryId'); const titleId = c.req.param('titleId'); const tenantId = c.get('tenantId');
     const row = await c.env.DB.prepare("SELECT id FROM ai_titles WHERE id = ? AND category_id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1").bind(titleId, categoryId, tenantId).first();
     if (!row) return c.json({ error: 'not_retryable', message: '标题不存在、无权访问或当前不是失败状态' }, 409);
+    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const timestamp = now();
-    await c.env.DB.prepare("UPDATE ai_titles SET status = 'QUEUED', error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(timestamp, titleId, tenantId).run();
-    await enqueueProductionJobs(c.env, c.executionCtx, [{ type: 'titles', tenantId, categoryId, titleIds: [titleId] }]);
+    await c.env.DB.prepare("UPDATE ai_titles SET status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(timestamp, titleId, tenantId).run();
+    await enqueueProductionJobs(c.env, c.executionCtx, [{ type: 'title', tenantId, categoryId, titleId }]);
     const next = await c.env.DB.prepare('SELECT * FROM ai_titles WHERE id = ? AND tenant_id = ? LIMIT 1').bind(titleId, tenantId).first<Record<string, unknown>>();
     return c.json({ data: next ? mapAiTitle(next) : null }, 202);
   });
@@ -2166,6 +2468,7 @@ export default {
     if (env.CACHE) await env.CACHE.put('last-cron', new Date().toISOString(), { expirationTtl: 3600 });
     await recoverStaleTextJobs(env);
     await recoverPendingThumbnailPolls(env);
+    await redispatchQueuedAiJobs(env);
     await drainDuePublishes(env);
     await drainDueAdPublishes(env);
   },
