@@ -71,16 +71,16 @@ export async function getAiSettings(): Promise<AiSettings> {
   return payload.data;
 }
 
-export async function saveAiSettings(input: { baseUrl: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }): Promise<void> {
+export async function saveAiSettings(input: { textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }): Promise<void> {
   await request('/api/ai-settings', { method: 'PUT', body: JSON.stringify(input) });
 }
 
-export async function createAiApiKey(input: { apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
+export async function createAiApiKey(input: { baseUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
   const payload = await request<{ data: AiApiKey }>('/api/ai-keys', { method: 'POST', body: JSON.stringify(input) });
   return payload.data;
 }
 
-export async function updateAiApiKey(keyId: string, input: { apiKey?: string; maxConcurrency?: number; status?: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
+export async function updateAiApiKey(keyId: string, input: { baseUrl?: string; apiKey?: string; maxConcurrency?: number; status?: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
   const payload = await request<{ data: AiApiKey }>(`/api/ai-keys/${encodeURIComponent(keyId)}`, { method: 'PATCH', body: JSON.stringify(input) });
   return payload.data;
 }

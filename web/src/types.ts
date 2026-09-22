@@ -111,7 +111,6 @@ export interface UiTheme {
 
 export interface AiSettings {
   provider: 'ALIYUN';
-  baseUrl: string;
   textModel: string;
   imageModel: string;
   thumbnailWidth: number;
@@ -130,6 +129,7 @@ export interface AiSettings {
 
 export interface AiApiKey {
   id: string;
+  baseUrl: string;
   keyHint: string;
   maxConcurrency: number;
   runningCount: number;

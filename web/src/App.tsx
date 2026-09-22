@@ -349,7 +349,7 @@ export default function App() {
     finally { setAppearanceSaving(false); }
   }
 
-  async function submitAiSettings(values: { baseUrl: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }) {
+  async function submitAiSettings(values: { textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }) {
     setAiSettingsLoading(true);
     try {
       await saveAiSettings(values);
@@ -360,7 +360,7 @@ export default function App() {
     finally { setAiSettingsLoading(false); }
   }
 
-  async function addAiKey(values: { apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function addAiKey(values: { baseUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await createAiApiKey(values);
       setAiSettings(await getAiSettings());
@@ -371,7 +371,7 @@ export default function App() {
     }
   }
 
-  async function editAiKey(keyId: string, values: { apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function editAiKey(keyId: string, values: { baseUrl?: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await updateAiApiKey(keyId, values);
       setAiSettings(await getAiSettings());

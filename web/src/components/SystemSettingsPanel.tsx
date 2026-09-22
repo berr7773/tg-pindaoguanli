@@ -8,8 +8,8 @@ const { Text, Title } = Typography;
 const hexPattern = /^#[0-9a-fA-F]{6}$/;
 
 type AppearanceValues = UiTheme;
-type AiValues = { baseUrl: string; textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number };
-type AiKeyValues = { apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' };
+type AiValues = { textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number };
+type AiKeyValues = { baseUrl: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' };
 
 type Props = {
   canEditAppearance: boolean;
@@ -21,8 +21,8 @@ type Props = {
   onThemeChange: (theme: UiTheme) => void;
   onSaveAppearance: (theme: UiTheme) => void;
   onSaveAi: (values: AiValues) => void;
-  onCreateAiKey: (values: { apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
-  onUpdateAiKey: (keyId: string, values: { apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
+  onCreateAiKey: (values: { baseUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
+  onUpdateAiKey: (keyId: string, values: { baseUrl?: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
   onDeleteAiKey: (keyId: string) => Promise<void>;
 };
 
@@ -89,7 +89,6 @@ export default function SystemSettingsPanel({
   useEffect(() => {
     if (!aiSettings) return;
     aiForm.setFieldsValue({
-      baseUrl: aiSettings.baseUrl,
       textModel: aiSettings.textModel,
       imageModel: aiSettings.imageModel,
       thumbnailWidth: aiSettings.thumbnailWidth,
@@ -100,7 +99,7 @@ export default function SystemSettingsPanel({
   function openKeyEditor(key?: AiApiKey) {
     setEditingKey(key ?? null);
     keyForm.resetFields();
-    keyForm.setFieldsValue({ apiKey: undefined, maxConcurrency: key?.maxConcurrency ?? 1, status: key?.status ?? 'ACTIVE' });
+    keyForm.setFieldsValue({ baseUrl: key?.baseUrl ?? '', apiKey: undefined, maxConcurrency: key?.maxConcurrency ?? 1, status: key?.status ?? 'ACTIVE' });
     setKeyModalOpen(true);
   }
 
@@ -110,7 +109,7 @@ export default function SystemSettingsPanel({
     setKeySaving(true);
     try {
       if (editingKey) await onUpdateAiKey(editingKey.id, values);
-      else await onCreateAiKey({ apiKey: values.apiKey!, maxConcurrency: values.maxConcurrency, status: values.status });
+      else await onCreateAiKey({ baseUrl: values.baseUrl, apiKey: values.apiKey!, maxConcurrency: values.maxConcurrency, status: values.status });
       setKeyModalOpen(false);
     } finally {
       setKeySaving(false);
@@ -185,14 +184,11 @@ export default function SystemSettingsPanel({
         <div className="table-heading">
           <div>
             <Title level={5}>公共模型配置</Title>
-            <Text type="secondary">当前租户的所有 API Key 共用以下接口、模型和缩略图尺寸。</Text>
+            <Text type="secondary">当前租户的所有 API Key 共用以下模型和缩略图尺寸。</Text>
           </div>
           <Tag color={aiSettings?.hasApiKey ? 'success' : 'warning'}>{aiSettings?.hasApiKey ? '已有可用 Key' : '暂无可用 Key'}</Tag>
         </div>
         <Form form={aiForm} layout="vertical" className="system-settings-form" disabled={!canEditAi} onFinish={onSaveAi}>
-            <Form.Item name="baseUrl" label="OpenAI 兼容地址" rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }]}>
-              <Input placeholder="https://example.com/compatible-mode/v1" />
-            </Form.Item>
             <Row gutter={16}>
               <Col span={12}>
                 <Form.Item name="textModel" label="文本模型" rules={[{ required: true, message: '请输入文本模型' }]}>
@@ -247,6 +243,7 @@ export default function SystemSettingsPanel({
           dataSource={aiSettings?.keys ?? []}
           locale={{ emptyText: '还没有 API Key' }}
           columns={[
+            { title: '接口地址', dataIndex: 'baseUrl', key: 'baseUrl', width: 300, ellipsis: true },
             { title: 'API Key', dataIndex: 'keyHint', key: 'keyHint' },
             { title: '并发上限', dataIndex: 'maxConcurrency', key: 'maxConcurrency', width: 110 },
             { title: '运行中', dataIndex: 'runningCount', key: 'runningCount', width: 90 },
@@ -259,6 +256,9 @@ export default function SystemSettingsPanel({
       </Card>
       <Modal title={editingKey ? '编辑 API Key' : '新增 API Key'} open={keyModalOpen} okText="保存" cancelText="取消" confirmLoading={keySaving} onOk={() => void submitKey()} onCancel={() => setKeyModalOpen(false)} destroyOnHidden forceRender>
         <Form form={keyForm} layout="vertical" initialValues={{ maxConcurrency: 1, status: 'ACTIVE' }}>
+          <Form.Item name="baseUrl" label="OpenAI 兼容地址" rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }, { pattern: /^https:\/\//, message: '接口地址必须使用 HTTPS' }]}>
+            <Input placeholder="https://example.com/compatible-mode/v1" />
+          </Form.Item>
           <Form.Item name="apiKey" label="API Key" extra={editingKey ? `当前：${editingKey.keyHint}；留空表示不更换` : undefined} rules={editingKey ? [] : [{ required: true, message: '请输入 API Key' }]}>
             <Input.Password autoComplete="new-password" placeholder={editingKey ? '留空保持现有密钥' : '请输入 API Key'} />
           </Form.Item>
