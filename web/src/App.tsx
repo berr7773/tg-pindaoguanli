@@ -41,7 +41,7 @@ import {
   UserAddOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import { clearAiTaskLogs, createAiApiKey, createUser, deleteAiApiKey, deleteAiTaskLogs, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAiTasks, getAuthStatus, getCategories, getCurrentUser, getUiSettings, getUsers, login, logout, publishAdPost, publishComposedPost, retryAiTask, saveAiSettings, saveCategory, saveResource, saveUiSettings, setTenantId, setupAdmin, updateAiApiKey, updateUser } from './api';
+import { clearAiTaskLogs, createAiApiKey, createUser, deleteAiApiKey, deleteAiTaskLogs, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAiTasks, getAuthStatus, getCategories, getCurrentUser, getUiSettings, getUsers, login, logout, publishAdPost, publishComposedPost, retryAiTasks, saveAiSettings, saveCategory, saveResource, saveUiSettings, setTenantId, setupAdmin, updateAiApiKey, updateUser } from './api';
 import AiTaskLogPanel from './components/AiTaskLogPanel';
 import BrandLogo from './components/BrandLogo';
 import CategoryTreeNav from './components/CategoryTreeNav';
@@ -112,6 +112,7 @@ export default function App() {
   const [logsPageSize, setLogsPageSize] = useState(20);
   const [logsTotal, setLogsTotal] = useState(0);
   const [retryingTaskId, setRetryingTaskId] = useState<string>();
+  const [logsRetrying, setLogsRetrying] = useState(false);
   const [logsDeleting, setLogsDeleting] = useState(false);
   const [expandedPrimaryIds, setExpandedPrimaryIds] = useState<string[]>([]);
 
@@ -407,16 +408,22 @@ export default function App() {
     finally { setLogsLoading(false); }
   }
 
-  async function retryFailedTask(task: AiTaskRecord) {
-    setRetryingTaskId(task.id);
+  async function retryFailedTasks(tasks: AiTaskRecord[]) {
+    if (!tasks.length) return false;
+    setLogsRetrying(true);
+    setRetryingTaskId(tasks.length === 1 ? tasks[0]!.id : undefined);
     try {
-      await retryAiTask(task.stage, task.id);
-      message.success('任务已重新加入队列');
+      const result = await retryAiTasks(tasks.map(({ id, stage }) => ({ id, stage })));
+      if (result.skipped) message.warning(`${result.retried} 条任务已重新排队，${result.skipped} 条状态已变化并跳过`);
+      else message.success(`${result.retried} 条任务已重新加入队列`);
       await openGenerationTasks('queue', 1, logsPageSize);
+      return true;
     } catch (error) {
       message.error(error instanceof Error ? error.message : '任务重试失败');
+      return false;
     } finally {
       setRetryingTaskId(undefined);
+      setLogsRetrying(false);
     }
   }
 
@@ -735,7 +742,7 @@ export default function App() {
         ) : activeMenu === 'users' ? <Card className="workspace-card tenant-management-card" bordered={false}>
           <div className="table-heading"><div><Title level={5}>用户列表</Title><Text type="secondary">每个用户使用自己的账号密码登录，并拥有完全隔离的数据</Text></div><Space><Tag color="purple">总控视图</Tag><Button type="primary" icon={<UserAddOutlined />} onClick={openCreateUser}>新建用户</Button></Space></div>
           <Table<UserAccount> rowKey="id" dataSource={users} pagination={false} columns={[{ title: '用户', key: 'user', render: (_, user) => <Space><span className="category-dot" style={{ background: user.workspaceId === activeWorkspaceId ? '#246bfe' : '#b7c0cf' }} /><div><Text strong>{user.displayName}</Text><div className="muted">@{user.username}</div></div>{user.workspaceId === activeWorkspaceId && <Tag color="blue">正在查看</Tag>}</Space> }, { title: '账号类型', key: 'type', render: (_, user) => <Tag color={user.isSuperAdmin ? 'purple' : 'default'}>{user.isSuperAdmin ? '总控' : '普通用户'}</Tag> }, { title: '状态', dataIndex: 'status', key: 'status', render: (value: string) => <Tag color={value === 'ACTIVE' ? 'success' : 'default'}>{value === 'ACTIVE' ? '启用' : '停用'}</Tag> }, { title: '操作', key: 'actions', render: (_, user) => <Space><Button type="link" icon={<EditOutlined />} onClick={() => openEditUser(user)}>编辑</Button><Button type="link" disabled={user.workspaceId === activeWorkspaceId} onClick={() => { switchWorkspace(user.workspaceId); setActiveMenu('categories'); }}>查看数据</Button><Popconfirm title={`永久删除用户“${user.displayName}”？`} description="该用户的账号、分类、全部资源和 AI 产物都会永久删除，无法恢复。" okText="永久删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => void removeUser(user)}><Button type="link" danger icon={<DeleteOutlined />} disabled={user.id === currentUser.id || user.isSuperAdmin}>删除</Button></Popconfirm></Space> }]} />
-        </Card> : activeMenu === 'generation-logs' ? <AiTaskLogPanel view={aiTaskView} tasks={aiTasks} summary={aiTaskSummary} loading={logsLoading} retryingTaskId={retryingTaskId} deleting={logsDeleting} page={logsPage} pageSize={logsPageSize} total={logsTotal} onViewChange={(view) => void openGenerationTasks(view, 1, logsPageSize)} onRefresh={() => void openGenerationTasks(aiTaskView, logsPage, logsPageSize)} onPageChange={(page, pageSize) => void openGenerationTasks(aiTaskView, page, pageSize)} onRetry={(task) => void retryFailedTask(task)} onDelete={(tasks) => void deleteTaskLogs(tasks)} onClear={() => void clearTaskLogs()} /> : (
+        </Card> : activeMenu === 'generation-logs' ? <AiTaskLogPanel view={aiTaskView} tasks={aiTasks} summary={aiTaskSummary} loading={logsLoading} retrying={logsRetrying} retryingTaskId={retryingTaskId} deleting={logsDeleting} page={logsPage} pageSize={logsPageSize} total={logsTotal} onViewChange={(view) => void openGenerationTasks(view, 1, logsPageSize)} onRefresh={() => void openGenerationTasks(aiTaskView, logsPage, logsPageSize)} onPageChange={(page, pageSize) => void openGenerationTasks(aiTaskView, page, pageSize)} onRetry={retryFailedTasks} onDelete={(tasks) => void deleteTaskLogs(tasks)} onClear={() => void clearTaskLogs()} /> : (
           <SystemSettingsPanel
             canEditAppearance={currentUser.isSuperAdmin}
             canEditAi

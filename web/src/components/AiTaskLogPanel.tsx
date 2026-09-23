@@ -12,6 +12,7 @@ type Props = {
   tasks: AiTaskRecord[];
   summary: AiTaskSummary;
   loading: boolean;
+  retrying: boolean;
   retryingTaskId?: string;
   page: number;
   pageSize: number;
@@ -20,7 +21,7 @@ type Props = {
   onViewChange: (view: AiTaskView) => void;
   onRefresh: () => void;
   onPageChange: (page: number, pageSize: number) => void;
-  onRetry: (task: AiTaskRecord) => void;
+  onRetry: (tasks: AiTaskRecord[]) => Promise<boolean>;
   onDelete: (tasks: AiTaskRecord[]) => void;
   onClear: () => void;
 };
@@ -47,6 +48,7 @@ export default function AiTaskLogPanel({
   tasks,
   summary,
   loading,
+  retrying,
   retryingTaskId,
   page,
   pageSize,
@@ -86,7 +88,7 @@ export default function AiTaskLogPanel({
     { title: '对象', dataIndex: 'itemName', ellipsis: true },
     { title: '详情', dataIndex: 'message', ellipsis: true, render: (value: string | null, task) => <Tooltip title={value ?? undefined}><Text type={task.status === 'FAILED' ? 'danger' : 'secondary'}>{value || '生成完成'}</Text></Tooltip> },
     { title: 'API Key', dataIndex: 'aiKeyHint', width: 150, render: (value: string | null) => value ? <Text code>{value}</Text> : '-' },
-    { title: '操作', key: 'actions', width: 100, fixed: 'right', render: (_, task) => task.status === 'FAILED' ? <Button type="link" size="small" icon={<RetweetOutlined />} loading={retryingTaskId === task.id} onClick={() => onRetry(task)}>重试</Button> : null },
+    { title: '操作', key: 'actions', width: 100, fixed: 'right', render: (_, task) => task.status === 'FAILED' ? <Button type="link" size="small" icon={<RetweetOutlined />} loading={retrying && retryingTaskId === task.id} onClick={() => void onRetry([task])}>重试</Button> : null },
   ];
 
   return (
@@ -99,6 +101,17 @@ export default function AiTaskLogPanel({
         <Space wrap>
           {view !== 'queue' && (
             <>
+              {view === 'failed' && (
+                <Button
+                  type="primary"
+                  icon={<RetweetOutlined />}
+                  disabled={!selectedTasks.length}
+                  loading={retrying}
+                  onClick={() => void onRetry(selectedTasks).then((succeeded) => { if (succeeded) setSelectedRowKeys([]); })}
+                >
+                  批量重试{selectedTasks.length ? ` (${selectedTasks.length})` : ''}
+                </Button>
+              )}
               <Popconfirm
                 title={`删除选中的 ${selectedTasks.length} 条日志？`}
                 description="只清除日志显示，不删除已生成的内容。"
@@ -111,7 +124,7 @@ export default function AiTaskLogPanel({
                   setSelectedRowKeys([]);
                 }}
               >
-                <Button danger icon={<DeleteOutlined />} disabled={!selectedTasks.length} loading={deleting}>
+                <Button danger icon={<DeleteOutlined />} disabled={!selectedTasks.length || retrying} loading={deleting}>
                   删除所选{selectedTasks.length ? ` (${selectedTasks.length})` : ''}
                 </Button>
               </Popconfirm>
@@ -123,7 +136,7 @@ export default function AiTaskLogPanel({
                 okButtonProps={{ danger: true }}
                 onConfirm={onClear}
               >
-                <Button danger icon={<DeleteOutlined />} loading={deleting}>一键清空日志</Button>
+                <Button danger icon={<DeleteOutlined />} disabled={retrying} loading={deleting}>一键清空日志</Button>
               </Popconfirm>
             </>
           )}
@@ -146,7 +159,7 @@ export default function AiTaskLogPanel({
         loading={loading}
         dataSource={tasks}
         columns={view === 'queue' ? queueColumns : completedColumns}
-        rowSelection={view === 'queue' ? undefined : { selectedRowKeys, onChange: setSelectedRowKeys }}
+        rowSelection={view === 'queue' ? undefined : { selectedRowKeys, onChange: setSelectedRowKeys, getCheckboxProps: () => ({ disabled: retrying || deleting }) }}
         pagination={false}
         scroll={{ x: view === 'queue' ? 1230 : 1180 }}
         locale={{ emptyText: view === 'queue' ? '当前没有排队任务' : view === 'success' ? '当前没有成功任务' : '当前没有失败任务' }}

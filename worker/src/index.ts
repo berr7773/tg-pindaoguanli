@@ -83,6 +83,8 @@ const categorySchema = z.object({
   publishIntervalHours: z.number().int().min(0).max(168).optional(),
 });
 const credentialsSchema = z.object({ username: z.string().trim().toLowerCase().regex(/^[a-z0-9_.-]{3,40}$/), password: z.string().min(8).max(128) });
+const aiTaskReferenceSchema = z.object({ stage: z.enum(['TITLE', 'ARTICLE', 'THUMBNAIL']), id: z.string().min(1) });
+type AiTaskReference = z.infer<typeof aiTaskReferenceSchema>;
 
 function encodeBase64Url(bytes: Uint8Array) {
   let binary = '';
@@ -758,6 +760,52 @@ async function enqueueProductionJobs(env: Env, _ctx: { waitUntil(promise: Promis
     await Promise.all(jobs.map((job) => markUnexpectedJobFailure(env, job, error)));
     throw error;
   }
+}
+
+async function retryFailedAiTasks(env: Env, executionCtx: { waitUntil(promise: Promise<unknown>): void } | undefined, tenantId: string, tasks: AiTaskReference[]) {
+  type RetryRow = { id: string; category_id: string; topic: string | null };
+  const timestamp = now();
+  const lookups = tasks.map((task) => {
+    if (task.stage === 'TITLE') return env.DB.prepare("SELECT id, category_id, topic FROM ai_titles WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1").bind(task.id, tenantId);
+    if (task.stage === 'ARTICLE') return env.DB.prepare("SELECT id, category_id, NULL AS topic FROM ai_articles WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1").bind(task.id, tenantId);
+    return env.DB.prepare("SELECT id, category_id, NULL AS topic FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1").bind(task.id, tenantId);
+  });
+  const lookupResults = await env.DB.batch<RetryRow>(lookups);
+  const candidates: Array<{ task: AiTaskReference; update: D1PreparedStatement; job: ProductionJob }> = [];
+  for (let index = 0; index < tasks.length; index += 1) {
+    const task = tasks[index]!;
+    const row = lookupResults[index]?.results?.[0];
+    if (!row) continue;
+    if (task.stage === 'TITLE') {
+      candidates.push({
+        task,
+        update: env.DB.prepare("UPDATE ai_titles SET title = ?, status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
+          .bind(`排队中 · ${row.topic ?? ''}`, timestamp, task.id, tenantId),
+        job: { type: 'title', tenantId, categoryId: row.category_id, titleId: task.id },
+      });
+    } else if (task.stage === 'ARTICLE') {
+      candidates.push({
+        task,
+        update: env.DB.prepare("UPDATE ai_articles SET content = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
+          .bind(timestamp, task.id, tenantId),
+        job: { type: 'article', tenantId, articleId: task.id },
+      });
+    } else {
+      candidates.push({
+        task,
+        update: env.DB.prepare("UPDATE ai_thumbnails SET asset_url = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
+          .bind(timestamp, task.id, tenantId),
+        job: { type: 'thumbnail', tenantId, thumbnailId: task.id },
+      });
+    }
+  }
+  if (!candidates.length) return { retried: 0, skipped: tasks.length, tasks: [] as AiTaskReference[] };
+  const updateResults = await env.DB.batch(candidates.map((candidate) => candidate.update));
+  const retriedCandidates = candidates.filter((_, index) => Number(updateResults[index]?.meta.changes ?? 0) > 0);
+  if (!retriedCandidates.length) return { retried: 0, skipped: tasks.length, tasks: [] as AiTaskReference[] };
+  await env.DB.batch(retriedCandidates.map(({ task }) => env.DB.prepare('DELETE FROM ai_task_log_hidden WHERE tenant_id = ? AND stage = ? AND task_id = ?').bind(tenantId, task.stage, task.id)));
+  await enqueueProductionJobs(env, executionCtx, retriedCandidates.map((candidate) => candidate.job));
+  return { retried: retriedCandidates.length, skipped: tasks.length - retriedCandidates.length, tasks: retriedCandidates.map((candidate) => candidate.task) };
 }
 
 async function failUnexpectedTask(env: Env, table: AiTaskTable, id: string, tenantId: string, message: string, clearPoll = false) {
@@ -1966,6 +2014,16 @@ function registerApi(prefix: string) {
     return c.json({ ok: true, deleted });
   });
 
+  app.post(`${prefix}/ai-tasks/retry`, async (c) => {
+    const parsed = z.object({ tasks: z.array(aiTaskReferenceSchema).min(1).max(100) }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择 1-100 条失败任务' }, 400);
+    const tenantId = c.get('tenantId');
+    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    const uniqueTasks = [...new Map(parsed.data.tasks.map((task) => [`${task.stage}:${task.id}`, task])).values()];
+    const result = await retryFailedAiTasks(c.env, c.executionCtx, tenantId, uniqueTasks);
+    return c.json({ data: { ...result, status: 'QUEUED', queuedAt: now() } }, 202);
+  });
+
   app.post(`${prefix}/ai-tasks/:stage/:taskId/retry`, async (c) => {
     const parsed = z.object({
       stage: z.enum(['TITLE', 'ARTICLE', 'THUMBNAIL']),
@@ -1975,35 +2033,9 @@ function registerApi(prefix: string) {
     const tenantId = c.get('tenantId');
     try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const { stage, taskId } = parsed.data;
-    const timestamp = now();
-    let job: ProductionJob;
-    let updated: D1Result;
-    if (stage === 'TITLE') {
-      const row = await c.env.DB.prepare("SELECT category_id, topic FROM ai_titles WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1")
-        .bind(taskId, tenantId).first<{ category_id: string; topic: string }>();
-      if (!row) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
-      updated = await c.env.DB.prepare("UPDATE ai_titles SET title = ?, status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
-        .bind(`排队中 · ${row.topic}`, timestamp, taskId, tenantId).run();
-      job = { type: 'title', tenantId, categoryId: row.category_id, titleId: taskId };
-    } else if (stage === 'ARTICLE') {
-      const row = await c.env.DB.prepare("SELECT category_id FROM ai_articles WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1")
-        .bind(taskId, tenantId).first<{ category_id: string }>();
-      if (!row) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
-      updated = await c.env.DB.prepare("UPDATE ai_articles SET content = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
-        .bind(timestamp, taskId, tenantId).run();
-      job = { type: 'article', tenantId, articleId: taskId };
-    } else {
-      const row = await c.env.DB.prepare("SELECT category_id FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1")
-        .bind(taskId, tenantId).first<{ category_id: string }>();
-      if (!row) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
-      updated = await c.env.DB.prepare("UPDATE ai_thumbnails SET asset_url = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
-        .bind(timestamp, taskId, tenantId).run();
-      job = { type: 'thumbnail', tenantId, thumbnailId: taskId };
-    }
-    if (!Number(updated.meta.changes ?? 0)) return c.json({ error: 'not_retryable', message: '任务状态已变化，请刷新后重试' }, 409);
-    await c.env.DB.prepare('DELETE FROM ai_task_log_hidden WHERE tenant_id = ? AND stage = ? AND task_id = ?').bind(tenantId, stage, taskId).run();
-    await enqueueProductionJobs(c.env, c.executionCtx, [job]);
-    return c.json({ data: { id: taskId, stage, status: 'QUEUED', queuedAt: timestamp } }, 202);
+    const result = await retryFailedAiTasks(c.env, c.executionCtx, tenantId, [{ stage, id: taskId }]);
+    if (!result.retried) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
+    return c.json({ data: { id: taskId, stage, status: 'QUEUED', queuedAt: now() } }, 202);
   });
 
   app.delete(`${prefix}/generation-logs`, async (c) => {

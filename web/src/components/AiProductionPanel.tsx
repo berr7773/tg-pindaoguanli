@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { App, Button, Card, Col, Collapse, Empty, Form, Input, InputNumber, List, Pagination, Row, Space, Spin, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { BookOutlined, FileTextOutlined, FormOutlined, PictureOutlined, ReloadOutlined } from '@ant-design/icons';
-import { generateArticles, generateThumbnails, generateTitles, getAiWorkspace, getComposedPosts, retryAiTitle } from '../api';
+import { BookOutlined, FileTextOutlined, FormOutlined, PictureOutlined, ReloadOutlined, RetweetOutlined } from '@ant-design/icons';
+import { generateArticles, generateThumbnails, generateTitles, getAiWorkspace, getComposedPosts, retryAiTasks, retryAiTitle } from '../api';
 import { contentFormatLabel } from '../contentPrompt';
 import { TelegramButtonGrid } from './TelegramButtonGrid';
 import type { AiArticle, AiThumbnail, AiTitle, Category, ComposedPost } from '../types';
@@ -112,6 +112,9 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   }).length, [selectedArticleIds, latestThumbByArticle]);
   const unusedThumbs = useMemo(() => thumbnails.filter((item) => item.status !== 'COMPLETED'), [thumbnails]);
   const usedThumbs = useMemo(() => thumbnails.filter((item) => item.status === 'COMPLETED'), [thumbnails]);
+  const failedTitles = useMemo(() => titles.filter((item) => item.status === 'FAILED'), [titles]);
+  const failedArticles = useMemo(() => articles.filter((item) => item.status === 'FAILED'), [articles]);
+  const failedThumbnails = useMemo(() => thumbnails.filter((item) => item.status === 'FAILED'), [thumbnails]);
   const pendingItems = [...titles, ...articles, ...thumbnails].filter(isPendingAi);
   const hasPendingWork = pendingItems.length > 0;
   const queuedCount = pendingItems.filter((item) => item.status === 'QUEUED').length;
@@ -248,6 +251,29 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
       message.success('标题已重新加入队列');
     } catch (error) {
       message.error(error instanceof Error ? error.message : '标题重试失败');
+    } finally {
+      setEnqueueing(false);
+      await load();
+    }
+  }
+
+  async function retryFailedBatch(stage: 'TITLE' | 'ARTICLE' | 'THUMBNAIL', ids: string[]) {
+    if (!ids.length) return;
+    setEnqueueing(true);
+    try {
+      const result = await retryAiTasks(ids.map((id) => ({ id, stage })));
+      const label = stage === 'TITLE' ? '标题' : stage === 'ARTICLE' ? '正文' : '配图';
+      if (result.retried) {
+        if (stage === 'TITLE') pendingKindsRef.current.titles = true;
+        else if (stage === 'ARTICLE') pendingKindsRef.current.articles = true;
+        else pendingKindsRef.current.thumbs = true;
+        pendingWatchRef.current = true;
+      }
+      if (!result.retried) message.info(`所选失败${label}的状态已变化，无需重复重试`);
+      else if (result.skipped) message.warning(`${result.retried} 个失败${label}已重新排队，${result.skipped} 个状态已变化并跳过`);
+      else message.success(`${result.retried} 个失败${label}已重新加入队列`);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '批量重试失败');
     } finally {
       setEnqueueing(false);
       await load();
@@ -431,6 +457,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
             <Space wrap>
               <Button type="primary" htmlType="submit" loading={enqueueing}>生成标题</Button>
               <Button onClick={() => void createFullPipeline()} loading={enqueueing}>一键生成到配图</Button>
+              {failedTitles.length > 0 && <Button icon={<RetweetOutlined />} loading={enqueueing} onClick={() => void retryFailedBatch('TITLE', failedTitles.map((item) => item.id))}>批量重试失败标题 ({failedTitles.length})</Button>}
               {titles.length > 0 && <Button type="link" onClick={() => goStep(1)}>下一步：写内容</Button>}
             </Space>
           </Form>
@@ -450,6 +477,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
             <Space wrap>
               <Button onClick={() => goStep(0)}>返回标题</Button>
               <Button type="primary" icon={<FileTextOutlined />} disabled={!selectedTitleIds.length} loading={enqueueing} onClick={() => void createArticles()}>生成内容</Button>
+              {failedArticles.length > 0 && <Button icon={<RetweetOutlined />} loading={enqueueing} onClick={() => void retryFailedBatch('ARTICLE', failedArticles.map((item) => item.id))}>批量重试失败正文 ({failedArticles.length})</Button>}
               {articles.length > 0 && <Button type="link" onClick={() => goStep(2)}>下一步：配图</Button>}
             </Space>
           </div>
@@ -477,6 +505,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
             <Space wrap>
               <Button onClick={() => goStep(1)}>返回内容</Button>
               <Button type="primary" icon={<PictureOutlined />} disabled={!selectedArticleIds.length} loading={enqueueing} onClick={() => void createThumbnails()}>{retryableCount ? '重试配图' : '生成缩略图'}</Button>
+              {failedThumbnails.length > 0 && <Button icon={<RetweetOutlined />} loading={enqueueing} onClick={() => void retryFailedBatch('THUMBNAIL', failedThumbnails.map((item) => item.id))}>批量重试失败配图 ({failedThumbnails.length})</Button>}
               {usedArticles.length > 0 && <Button type="link" onClick={() => goStep(3)}>下一步：已入库</Button>}
             </Space>
           </div>

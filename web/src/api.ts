@@ -202,6 +202,18 @@ export async function retryAiTask(stage: AiTaskRecord['stage'], taskId: string):
   await request(`/api/ai-tasks/${stage}/${encodeURIComponent(taskId)}/retry`, { method: 'POST' });
 }
 
+export async function retryAiTasks(tasks: Array<Pick<AiTaskRecord, 'id' | 'stage'>>): Promise<{ retried: number; skipped: number }> {
+  let retried = 0;
+  let skipped = 0;
+  for (let offset = 0; offset < tasks.length; offset += 100) {
+    const batch = tasks.slice(offset, offset + 100);
+    const payload = await request<{ data: { retried: number; skipped: number } }>('/api/ai-tasks/retry', { method: 'POST', body: JSON.stringify({ tasks: batch }) });
+    retried += payload.data.retried;
+    skipped += payload.data.skipped;
+  }
+  return { retried, skipped };
+}
+
 export async function deleteAiTaskLogs(tasks: Array<Pick<AiTaskRecord, 'id' | 'stage'>>): Promise<{ ok: boolean; deleted: number }> {
   return request('/api/ai-tasks', { method: 'DELETE', body: JSON.stringify({ tasks }) });
 }
