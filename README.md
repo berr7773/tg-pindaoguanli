@@ -2,9 +2,13 @@
 
 Telegram 频道运营后台。按**两级分类**管机器人、按钮、频道，用阿里云 AI 写标题、正文和横版缩略图，成稿进帖子库，可手动或按间隔发到 Telegram。
 
-## 生产部署（GitHub → Cloudflare）
+## 生产部署
 
-代码仓库：[berr7773/tg-pindaoguanli](https://github.com/berr7773/tg-pindaoguanli)。Worker 名：**`tg-guanlipindao`**。线上地址：https://tg-guanlipindao.cloudzhanqun.workers.dev 。页面和 `/api` 同一个站点。推送 `main` 后 GitHub Actions 会迁移 D1 并部署。
+项目支持两种运行方式：原 Cloudflare Worker 部署，以及自有服务器上的 Docker Compose 部署。服务器版使用 PostgreSQL 数据库任务队列，不再依赖 Cloudflare Queues；API、AI 执行器和定时调度器相互独立。
+
+服务器迁移、D1 数据导入、R2 复用和切流步骤见 [docs/SERVER_DEPLOYMENT.md](docs/SERVER_DEPLOYMENT.md)。Cloudflare 旧版部署说明见 [docs/PRODUCTION.md](docs/PRODUCTION.md)。
+
+代码仓库：[berr7773/tg-pindaoguanli](https://github.com/berr7773/tg-pindaoguanli)。当前 Worker 名：**`tg-guanlipindao`**。在 GitHub 仓库变量 `DEPLOY_TARGET` 未设为 `server` 前，推送 `main` 仍会部署 Cloudflare，方便迁移期间保持线上服务。
 
 1. 仓库密钥 `CLOUDFLARE_API_TOKEN`：Cloudflare 控制台 → [API Tokens](https://dash.cloudflare.com/profile/api-tokens) → 用 **Edit Cloudflare Workers** 模板创建（需含 Workers、D1、R2、Queues）。
 2. 第一次打开线上地址，初始化总控，再到系统设置填阿里云 Key。
@@ -29,7 +33,8 @@ npm workspaces，两块：
 | 目录 | 技术 | 作用 |
 |------|------|------|
 | `web/` | Vite + React 18 + Ant Design | 管理后台，`http://localhost:5173`，`/api` 代理到 Worker |
-| `worker/` | Hono + Cloudflare Workers | 鉴权、D1、可选 KV / R2 / Queue；定时发帖与缩略图队列 |
+| `worker/` | Hono 业务核心 + Cloudflare Workers | 共用接口与业务逻辑；原 D1 / R2 / Queue 运行入口 |
+| `server/` | Node.js + PostgreSQL | 自有服务器 API、数据库任务执行器、定时调度器和存储适配 |
 
 产品页面叫「频道运营中心」，包名 `tg-category-console`。
 

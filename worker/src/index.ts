@@ -107,12 +107,17 @@ async function createPasswordRecord(password: string) {
   const salt = new Uint8Array(new ArrayBuffer(16)); crypto.getRandomValues(salt);
   return { passwordHash: encodeBase64Url(await derivePassword(password, salt)), passwordSalt: encodeBase64Url(salt), passwordIterations };
 }
+function timingSafeEqual(left: Uint8Array<ArrayBuffer>, right: Uint8Array<ArrayBuffer>) {
+  if (left.byteLength !== right.byteLength) return false;
+  let difference = 0;
+  for (let index = 0; index < left.byteLength; index += 1) difference |= left[index] ^ right[index];
+  return difference === 0;
+}
 async function verifyPassword(password: string, hash: string, salt: string, iterations: number) {
   try {
     const actual = await derivePassword(password, decodeBase64Url(salt), iterations);
     const expected = decodeBase64Url(hash);
-    const subtle = crypto.subtle as SubtleCrypto & { timingSafeEqual(a: ArrayBuffer, b: ArrayBuffer): boolean };
-    return subtle.timingSafeEqual(actual.buffer, expected.buffer);
+    return timingSafeEqual(actual, expected);
   } catch { return false; }
 }
 
@@ -201,7 +206,7 @@ async function reserveAiKey(env: Env, tenantId: string): Promise<AiKeyLease | nu
 }
 
 async function releaseAiKey(env: Env, tenantId: string, keyId: string) {
-  await env.DB.prepare('UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ?')
+  await env.DB.prepare('UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ? WHERE id = ? AND tenant_id = ?')
     .bind(now(), keyId, tenantId).run();
 }
 
@@ -445,8 +450,8 @@ type ThumbnailPollJob = { type: 'thumbnail-poll'; tenantId: string; thumbnailId:
 type TitleJob = { type: 'title'; tenantId: string; categoryId: string; titleId: string };
 type LegacyTitlesJob = { type: 'titles'; tenantId: string; categoryId: string; titleIds: string[] };
 type ArticleJob = { type: 'article'; tenantId: string; articleId: string };
-type ProductionJob = ThumbnailJob | ThumbnailPollJob | TitleJob | LegacyTitlesJob | ArticleJob;
-type JobResult = 'done' | 'busy';
+export type ProductionJob = ThumbnailJob | ThumbnailPollJob | TitleJob | LegacyTitlesJob | ArticleJob;
+export type JobResult = 'done' | 'busy';
 type AiTaskTable = 'ai_titles' | 'ai_articles' | 'ai_thumbnails';
 
 const IMAGE_POLL_INTERVAL_SECONDS = 15;
@@ -472,7 +477,7 @@ async function productionRowQueued(env: Env, table: AiTaskTable, id: string, ten
 async function finishAiTask(env: Env, table: AiTaskTable, id: string, tenantId: string, keyId: string, setClause: string, values: unknown[]) {
   const timestamp = now();
   const [release, updated] = await env.DB.batch([
-    env.DB.prepare(`UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ?
+    env.DB.prepare(`UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ?
       WHERE id = ? AND tenant_id = ? AND EXISTS (
         SELECT 1 FROM ${table} WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ?
       )`).bind(timestamp, keyId, tenantId, id, tenantId, keyId),
@@ -852,7 +857,7 @@ async function recoverStaleTextJobs(env: Env) {
   for (const row of titles.results ?? []) {
     const timestamp = now();
     const statements = [] as D1PreparedStatement[];
-    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_titles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
+    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_titles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
       .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id, staleBefore));
     statements.push(env.DB.prepare("UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
       .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore));
@@ -866,7 +871,7 @@ async function recoverStaleTextJobs(env: Env) {
   for (const row of articles.results ?? []) {
     const timestamp = now();
     const statements = [] as D1PreparedStatement[];
-    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_articles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
+    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_articles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
       .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id, staleBefore));
     statements.push(env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
       .bind(message, timestamp, timestamp, row.id, row.tenant_id, staleBefore));
@@ -887,7 +892,7 @@ async function recoverPendingThumbnailPolls(env: Env) {
     const timestamp = now();
     const message = '图片任务提交中断，请手动重试';
     const statements = [] as D1PreparedStatement[];
-    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = MAX(running_count - 1, 0), updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND provider_task_id IS NULL)")
+    if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND provider_task_id IS NULL)")
       .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id));
     statements.push(env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND provider_task_id IS NULL")
       .bind(message, timestamp, timestamp, row.id, row.tenant_id));
@@ -913,9 +918,9 @@ async function recoverPendingThumbnailPolls(env: Env) {
 
 async function redispatchQueuedAiJobs(env: Env) {
   const [titles, articles, thumbnails] = await Promise.all([
-    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys key WHERE key.tenant_id = task.tenant_id AND key.status = 'ACTIVE' AND key.api_key <> '' AND key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys key WHERE key.tenant_id = task.tenant_id AND key.status = 'ACTIVE' AND key.api_key <> '' AND key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys key WHERE key.tenant_id = task.tenant_id AND key.status = 'ACTIVE' AND key.api_key <> '' AND key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
   ]);
   const jobs: ProductionJob[] = [
     ...(titles.results ?? []).map((row): TitleJob => ({ type: 'title', tenantId: row.tenant_id, categoryId: row.category_id, titleId: row.id })),
@@ -940,6 +945,14 @@ async function handleProductionQueue(batch: MessageBatch<ProductionJob>, env: En
     }
     message.ack();
   }
+}
+
+export async function executeProductionJob(env: Env, job: ProductionJob): Promise<JobResult> {
+  return runProductionJob(env, job);
+}
+
+export async function failProductionJob(env: Env, job: ProductionJob, error: unknown) {
+  await markUnexpectedJobFailure(env, job, error);
 }
 function base64FromBuffer(buffer: ArrayBuffer) {
   const bytes = new Uint8Array(buffer); let binary = '';
@@ -983,7 +996,12 @@ async function getCategoryBoundary(db: D1Database, id: string, tenantId: string)
 
 function isChannelUniqueError(error: unknown) {
   const text = error instanceof Error ? `${error.message} ${error.cause ?? ''}` : String(error);
-  return /UNIQUE constraint failed/i.test(text);
+  return /unique constraint|duplicate key/i.test(text);
+}
+
+function isUniqueConstraintError(error: unknown) {
+  const text = error instanceof Error ? `${error.message} ${error.cause ?? ''}` : String(error);
+  return /unique constraint|duplicate key/i.test(text);
 }
 
 function channelBoundMessage(categoryName: string) {
@@ -1706,7 +1724,7 @@ function registerApi(prefix: string) {
         c.env.DB.prepare(`INSERT INTO user_accounts (id, username, display_name, password_hash, password_salt, password_iterations, status, created_at, updated_at, workspace_id) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)`).bind(id, parsed.data.username, parsed.data.displayName, password.passwordHash, password.passwordSalt, password.passwordIterations, timestamp, timestamp, workspaceId),
         c.env.DB.prepare("INSERT INTO tenant_members (tenant_id, user_id, role, status, created_at) VALUES (?, ?, 'OWNER', 'ACTIVE', ?)").bind(workspaceId, id, timestamp),
       ]);
-    } catch (error) { return c.json({ error: 'user_create_failed', message: String(error).includes('UNIQUE') ? '登录账号已存在' : '用户创建失败' }, 409); }
+    } catch (error) { return c.json({ error: 'user_create_failed', message: isUniqueConstraintError(error) ? '登录账号已存在' : '用户创建失败' }, 409); }
     return c.json({ data: { id, username: parsed.data.username, displayName: parsed.data.displayName, workspaceId, status: 'ACTIVE', isSuperAdmin: false, createdAt: timestamp } }, 201);
   });
 
@@ -1739,7 +1757,7 @@ function registerApi(prefix: string) {
     try {
       await c.env.DB.prepare(`UPDATE user_accounts SET ${updates.join(', ')} WHERE id = ?`).bind(...values).run();
     } catch (error) {
-      return c.json({ error: 'user_update_failed', message: String(error).includes('UNIQUE') ? '登录账号已存在' : '用户更新失败' }, 409);
+      return c.json({ error: 'user_update_failed', message: isUniqueConstraintError(error) ? '登录账号已存在' : '用户更新失败' }, 409);
     }
     if (parsed.data.password) {
       const token = getCookie(c, sessionCookie);
@@ -1824,7 +1842,7 @@ function registerApi(prefix: string) {
         c.env.DB.prepare('INSERT INTO tenant_members (tenant_id, user_id, role, status, created_at) VALUES (?, ?, \'OWNER\', \'ACTIVE\', ?)').bind(tenantId, userId, timestamp),
       ]);
     } catch (error) {
-      return c.json({ error: 'tenant_create_failed', message: String(error).includes('UNIQUE') ? 'slug 已被占用' : '租户创建失败' }, 409);
+      return c.json({ error: 'tenant_create_failed', message: isUniqueConstraintError(error) ? 'slug 已被占用' : '租户创建失败' }, 409);
     }
     return c.json({ data: { id: tenantId, name: parsed.data.name, slug: parsed.data.slug, role: 'OWNER' } }, 201);
   });
@@ -1990,11 +2008,12 @@ function registerApi(prefix: string) {
     const tenantId = c.get('tenantId');
     const timestamp = now();
     const tableByStage = { TITLE: 'ai_titles', ARTICLE: 'ai_articles', THUMBNAIL: 'ai_thumbnails' } as const;
-    const statements = parsed.data.tasks.map((task) => c.env.DB.prepare(`INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at)
+    const statements = parsed.data.tasks.map((task) => c.env.DB.prepare(`INSERT INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at)
       SELECT ?, ?, task.id, ? FROM ${tableByStage[task.stage]} task
       LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = ? AND hidden.task_id = task.id
       WHERE task.id = ? AND task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED')
-        AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))`)
+        AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))
+      ON CONFLICT(tenant_id, stage, task_id) DO UPDATE SET hidden_at = excluded.hidden_at`)
       .bind(tenantId, task.stage, timestamp, task.stage, task.id, tenantId));
     const results = await c.env.DB.batch(statements);
     const deleted = results.reduce((total, result) => total + Number(result.meta.changes ?? 0), 0);
@@ -2005,9 +2024,9 @@ function registerApi(prefix: string) {
     const tenantId = c.get('tenantId');
     const timestamp = now();
     const results = await c.env.DB.batch([
-      c.env.DB.prepare("INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'TITLE', task.id, ? FROM ai_titles task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'TITLE' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))").bind(timestamp, tenantId),
-      c.env.DB.prepare("INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'ARTICLE', task.id, ? FROM ai_articles task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'ARTICLE' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))").bind(timestamp, tenantId),
-      c.env.DB.prepare("INSERT OR REPLACE INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'THUMBNAIL', task.id, ? FROM ai_thumbnails task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'THUMBNAIL' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at))").bind(timestamp, tenantId),
+      c.env.DB.prepare("INSERT INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'TITLE', task.id, ? FROM ai_titles task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'TITLE' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at)) ON CONFLICT(tenant_id, stage, task_id) DO UPDATE SET hidden_at = excluded.hidden_at").bind(timestamp, tenantId),
+      c.env.DB.prepare("INSERT INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'ARTICLE', task.id, ? FROM ai_articles task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'ARTICLE' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at)) ON CONFLICT(tenant_id, stage, task_id) DO UPDATE SET hidden_at = excluded.hidden_at").bind(timestamp, tenantId),
+      c.env.DB.prepare("INSERT INTO ai_task_log_hidden (tenant_id, stage, task_id, hidden_at) SELECT task.tenant_id, 'THUMBNAIL', task.id, ? FROM ai_thumbnails task LEFT JOIN ai_task_log_hidden hidden ON hidden.tenant_id = task.tenant_id AND hidden.stage = 'THUMBNAIL' AND hidden.task_id = task.id WHERE task.tenant_id = ? AND task.status IN ('COMPLETED', 'FAILED') AND (hidden.hidden_at IS NULL OR hidden.hidden_at < COALESCE(task.updated_at, task.created_at)) ON CONFLICT(tenant_id, stage, task_id) DO UPDATE SET hidden_at = excluded.hidden_at").bind(timestamp, tenantId),
       c.env.DB.prepare('DELETE FROM generation_logs WHERE tenant_id = ?').bind(tenantId),
     ]);
     const deleted = results.slice(0, 3).reduce((total, result) => total + Number(result.meta.changes ?? 0), 0);
@@ -2607,16 +2626,25 @@ registerApi('/api/v1');
 
 app.get('/health', (c) => c.json({ ok: true, service: 'tg-category-worker' }));
 
+export async function runScheduledTasks(env: Env) {
+  if (env.CACHE) await env.CACHE.put('last-cron', new Date().toISOString(), { expirationTtl: 3600 });
+  await recoverStaleTextJobs(env);
+  await recoverPendingThumbnailPolls(env);
+  await redispatchQueuedAiJobs(env);
+  await drainDuePublishes(env);
+  await drainDueAdPublishes(env);
+}
+
+export async function runServerScheduledTasks(env: Env) {
+  await recoverStaleTextJobs(env);
+  await recoverPendingThumbnailPolls(env);
+  await drainDuePublishes(env);
+  await drainDueAdPublishes(env);
+}
+
 export default {
   fetch: app.fetch,
-  scheduled: async (_controller: ScheduledController, env: Env) => {
-    if (env.CACHE) await env.CACHE.put('last-cron', new Date().toISOString(), { expirationTtl: 3600 });
-    await recoverStaleTextJobs(env);
-    await recoverPendingThumbnailPolls(env);
-    await redispatchQueuedAiJobs(env);
-    await drainDuePublishes(env);
-    await drainDueAdPublishes(env);
-  },
+  scheduled: async (_controller: ScheduledController, env: Env) => runScheduledTasks(env),
   queue: handleProductionQueue,
 };
 export { app };

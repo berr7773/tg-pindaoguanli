@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+web/node_modules
+web/dist
+worker/node_modules
+worker/.wrangler
+server/node_modules
+server/dist
+.env
+*.log
