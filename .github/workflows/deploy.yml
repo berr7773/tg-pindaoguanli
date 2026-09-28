@@ -61,11 +61,13 @@ jobs:
           SERVER_PATH: ${{ secrets.SERVER_PATH }}
         run: |
           DEPLOY_PATH="${SERVER_PATH:-/opt/tg-channel-console}"
-          ssh -p "${SERVER_PORT:-22}" "$SERVER_USER@$SERVER_HOST" "mkdir -p '$DEPLOY_PATH'"
+          ssh -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
+            -p "${SERVER_PORT:-22}" "$SERVER_USER@$SERVER_HOST" "mkdir -p '$DEPLOY_PATH'"
           rsync -az --delete \
             --exclude='.git/' --exclude='.env' --exclude='node_modules/' --exclude='web/dist/' \
             --exclude='*.dump' --exclude='*.tgz' --exclude='d1-export.sql' \
-            -e "ssh -p ${SERVER_PORT:-22}" ./ "$SERVER_USER@$SERVER_HOST:$DEPLOY_PATH/"
+            -e "ssh -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=20 -p ${SERVER_PORT:-22}" \
+            ./ "$SERVER_USER@$SERVER_HOST:$DEPLOY_PATH/"
       - name: Deploy containers
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
@@ -73,4 +75,6 @@ jobs:
           SERVER_USER: ${{ secrets.SERVER_USER }}
           SERVER_PATH: ${{ secrets.SERVER_PATH }}
         run: |
-          ssh -p "${SERVER_PORT:-22}" "$SERVER_USER@$SERVER_HOST" "cd '${SERVER_PATH:-/opt/tg-channel-console}' && docker compose up -d --build --remove-orphans"
+          ssh -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
+            -p "${SERVER_PORT:-22}" "$SERVER_USER@$SERVER_HOST" \
+            "cd '${SERVER_PATH:-/opt/tg-channel-console}' && docker compose up -d --build --remove-orphans"
