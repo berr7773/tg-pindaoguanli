@@ -7,7 +7,7 @@ on:
 
 jobs:
   deploy:
-    if: vars.DEPLOY_TARGET != 'server'
+    if: vars.DEPLOY_TARGET == 'cloudflare'
     runs-on: ubuntu-latest
     permissions:
       contents: read

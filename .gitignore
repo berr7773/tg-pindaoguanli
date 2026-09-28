@@ -12,3 +12,4 @@ worker/.wrangler/
 d1-export*.sql
 backup*.dump
 media-backup*.tgz
+*.pem
