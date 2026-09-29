@@ -1178,13 +1178,35 @@ async function loadThumbnailBytes(env: Env, tenantId: string, assetUrl: string |
   return object.arrayBuffer();
 }
 
+function fetchErrorDetail(error: unknown) {
+  const fallback = error instanceof Error ? error.message : '未知网络错误';
+  const cause = error instanceof Error ? (error as Error & { cause?: unknown }).cause : null;
+  if (!cause || typeof cause !== 'object') return fallback;
+  const detail = cause as { code?: unknown; message?: unknown };
+  const code = typeof detail.code === 'string' ? detail.code : '';
+  const message = typeof detail.message === 'string' ? detail.message : '';
+  if (code && message && !message.includes(code)) return `${code}: ${message}`;
+  return message || code || fallback;
+}
+
 async function telegramCall(token: string, method: string, body: BodyInit, json = false) {
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    headers: json ? { 'content-type': 'application/json' } : undefined,
-    body,
-  });
-  const result = await response.json<{ ok: boolean; description?: string }>();
+  let response: Response;
+  try {
+    response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST',
+      headers: json ? { 'content-type': 'application/json' } : undefined,
+      body,
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (error) {
+    throw new Error(`Telegram 网络请求失败：${fetchErrorDetail(error)}`);
+  }
+  let result: { ok: boolean; description?: string };
+  try {
+    result = await response.json<{ ok: boolean; description?: string }>();
+  } catch {
+    throw new Error(`Telegram 返回内容无法解析（HTTP ${response.status}）`);
+  }
   if (!response.ok || !result.ok) throw new Error(result.description || 'Telegram 发送失败');
 }
 

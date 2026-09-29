@@ -8,6 +8,7 @@ x-server: &server
   environment:
     DATABASE_URL: postgresql://${POSTGRES_USER:-tgapp}:${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tgapp}
     NODE_ENV: production
+    NODE_OPTIONS: --dns-result-order=ipv4first
     LOCAL_STORAGE_PATH: /app/data/media
   volumes:
     - media_data:/app/data/media
