@@ -3,12 +3,12 @@ WORKDIR /app
 
 COPY package.json package-lock.json ./
 COPY web/package.json web/package.json
-COPY worker/package.json worker/package.json
+COPY core/package.json core/package.json
 COPY server/package.json server/package.json
 RUN npm ci
 
 COPY web web
-COPY worker worker
+COPY core core
 COPY server server
 RUN npm run build --workspace web && npm run build --workspace server
 

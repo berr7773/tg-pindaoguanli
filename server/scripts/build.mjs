@@ -1,6 +1,6 @@
 import { build } from 'esbuild';
 
-const entries = ['api', 'ai-worker', 'scheduler', 'migrate', 'import-d1'];
+const entries = ['api', 'ai-worker', 'scheduler', 'migrate'];
 
 await Promise.all(entries.map((entry) => build({
   entryPoints: [`src/${entry}.ts`],

@@ -1,4 +1,5 @@
 import pg, { type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
+import type { DatabaseResult, PreparedStatement } from '../../core/src/platform.ts';
 import { config } from './config.js';
 
 const { Pool } = pg;
@@ -47,7 +48,7 @@ function d1Result<T extends QueryResultRow>(result: QueryResult<T>) {
     success: true,
     results: result.rows,
     meta: { changes: result.rowCount ?? 0, duration: 0 },
-  } as unknown as D1Result<T>;
+  } satisfies DatabaseResult<T>;
 }
 
 class PostgresPreparedStatement {
@@ -65,10 +66,10 @@ class PostgresPreparedStatement {
     return new PostgresPreparedStatement(this.database, this.sql, values);
   }
 
-  async first<T extends QueryResultRow = Record<string, unknown>>(columnName?: string) {
+  async first<T extends QueryResultRow = Record<string, unknown>>(columnName?: string): Promise<T | null> {
     const result = await this.database.query<T>(this.sql, this.values);
     const row = result.rows[0] ?? null;
-    if (columnName && row) return (row as Record<string, unknown>)[columnName] ?? null;
+    if (columnName && row) return ((row as Record<string, unknown>)[columnName] ?? null) as T | null;
     return row as T | null;
   }
 
@@ -97,11 +98,11 @@ export class PostgresD1Database {
     return executor.query<T>(sql, values);
   }
 
-  async batch<T extends QueryResultRow = Record<string, unknown>>(statements: D1PreparedStatement[]) {
+  async batch<T extends QueryResultRow = Record<string, unknown>>(statements: PreparedStatement[]) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const results: D1Result<T>[] = [];
+      const results: DatabaseResult<T>[] = [];
       for (const statement of statements) {
         const prepared = statement as unknown as PostgresPreparedStatement;
         results.push(d1Result(await client.query<T>(prepared.sql, prepared.values)));
@@ -118,7 +119,7 @@ export class PostgresD1Database {
 
   async exec(sql: string) {
     await pool.query(sql);
-    return { count: 0, duration: 0 } as D1ExecResult;
+    return { count: 0, duration: 0 };
   }
 }
 

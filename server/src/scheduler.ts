@@ -1,4 +1,4 @@
-import { runServerScheduledTasks } from '../../worker/src/index.ts';
+import { runServerScheduledTasks } from '../../core/src/index.ts';
 import { config } from './config.js';
 import { pool } from './db.js';
 import { env } from './env.js';

@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server';
-import { app } from '../../worker/src/index.ts';
+import { app } from '../../core/src/index.ts';
 import { config } from './config.js';
 import { env } from './env.js';
 import { installShutdown } from './runtime.js';
@@ -15,7 +15,7 @@ const executionContext = {
 };
 
 const server = serve({
-  fetch: (request) => app.fetch(request, env, executionContext as ExecutionContext),
+  fetch: (request) => app.fetch(request, env, executionContext),
   hostname: config.host,
   port: config.port,
 });

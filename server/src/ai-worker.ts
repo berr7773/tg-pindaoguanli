@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { executeProductionJob, failProductionJob, type ProductionJob } from '../../worker/src/index.ts';
+import { executeProductionJob, failProductionJob, type ProductionJob } from '../../core/src/index.ts';
 import { config } from './config.js';
 import { env } from './env.js';
 import { claimJob, completeJob, releaseBusyJob } from './queue.js';

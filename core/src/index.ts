@@ -2,13 +2,13 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
+import type { Database, JobQueue, ObjectStorage, PreparedStatement } from './platform.ts';
 
 export interface Env {
-  DB: D1Database;
+  DB: Database;
   ENVIRONMENT?: string;
-  CACHE?: KVNamespace;
-  ASSETS?: R2Bucket;
-  DELIVERY_QUEUE?: Queue;
+  ASSETS?: ObjectStorage;
+  DELIVERY_QUEUE?: JobQueue;
 }
 
 type TenantRole = 'SUPER_ADMIN' | 'OWNER' | 'ADMIN' | 'EDITOR' | 'VIEWER';
@@ -265,7 +265,7 @@ function buildGenerationPrompt(ctx: PromptContext, task: string) {
   return parts.join('\n\n');
 }
 
-async function loadPromptContext(db: D1Database, categoryId: string, tenantId: string): Promise<PromptContext | null> {
+async function loadPromptContext(db: Database, categoryId: string, tenantId: string): Promise<PromptContext | null> {
   const category = await db.prepare('SELECT name, parent_id, content_prompt, content_format FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ name: string; parent_id: string | null; content_prompt: string | null; content_format: string | null }>();
   if (!category?.parent_id) return null;
   const parent = await db.prepare('SELECT name, content_prompt FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(category.parent_id, tenantId).first<{ name: string; content_prompt: string | null }>();
@@ -494,7 +494,7 @@ async function createArticleJobs(env: Env, tenantId: string, categoryId: string,
   const existing = await env.DB.prepare(`SELECT title_id FROM ai_articles WHERE title_id IN (${placeholders}) AND tenant_id = ?`).bind(...titleIds, tenantId).all<{ title_id: string }>();
   const existingIds = new Set((existing.results ?? []).map((row) => row.title_id));
   const timestamp = now();
-  const statements: D1PreparedStatement[] = [];
+  const statements: PreparedStatement[] = [];
   const jobs: ArticleJob[] = [];
   for (const title of titles) {
     if (existingIds.has(title.id)) continue;
@@ -515,7 +515,7 @@ async function createThumbnailJobs(env: Env, tenantId: string, categoryId: strin
   const existing = await env.DB.prepare(`SELECT article_id FROM ai_thumbnails WHERE article_id IN (${placeholders}) AND tenant_id = ?`).bind(...articleIds, tenantId).all<{ article_id: string }>();
   const existingIds = new Set((existing.results ?? []).map((row) => row.article_id));
   const timestamp = now();
-  const statements: D1PreparedStatement[] = [];
+  const statements: PreparedStatement[] = [];
   const jobs: ThumbnailJob[] = [];
   for (const article of articles) {
     if (existingIds.has(article.id)) continue;
@@ -776,7 +776,7 @@ async function retryFailedAiTasks(env: Env, executionCtx: { waitUntil(promise: P
     return env.DB.prepare("SELECT id, category_id, NULL AS topic FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1").bind(task.id, tenantId);
   });
   const lookupResults = await env.DB.batch<RetryRow>(lookups);
-  const candidates: Array<{ task: AiTaskReference; update: D1PreparedStatement; job: ProductionJob }> = [];
+  const candidates: Array<{ task: AiTaskReference; update: PreparedStatement; job: ProductionJob }> = [];
   for (let index = 0; index < tasks.length; index += 1) {
     const task = tasks[index]!;
     const row = lookupResults[index]?.results?.[0];
@@ -856,7 +856,7 @@ async function recoverStaleTextJobs(env: Env) {
   ]);
   for (const row of titles.results ?? []) {
     const timestamp = now();
-    const statements = [] as D1PreparedStatement[];
+    const statements = [] as PreparedStatement[];
     if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_titles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
       .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id, staleBefore));
     statements.push(env.DB.prepare("UPDATE ai_titles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
@@ -870,7 +870,7 @@ async function recoverStaleTextJobs(env: Env) {
   }
   for (const row of articles.results ?? []) {
     const timestamp = now();
-    const statements = [] as D1PreparedStatement[];
+    const statements = [] as PreparedStatement[];
     if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_articles WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND (started_at IS NULL OR started_at <= ?))")
       .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id, staleBefore));
     statements.push(env.DB.prepare("UPDATE ai_articles SET status = 'FAILED', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND (started_at IS NULL OR started_at <= ?)")
@@ -891,7 +891,7 @@ async function recoverPendingThumbnailPolls(env: Env) {
   for (const row of stale.results ?? []) {
     const timestamp = now();
     const message = '图片任务提交中断，请手动重试';
-    const statements = [] as D1PreparedStatement[];
+    const statements = [] as PreparedStatement[];
     if (row.ai_key_id) statements.push(env.DB.prepare("UPDATE ai_api_keys SET running_count = CASE WHEN running_count > 0 THEN running_count - 1 ELSE 0 END, updated_at = ? WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND ai_key_id = ? AND provider_task_id IS NULL)")
       .bind(timestamp, row.ai_key_id, row.tenant_id, row.id, row.tenant_id, row.ai_key_id));
     statements.push(env.DB.prepare("UPDATE ai_thumbnails SET status = 'FAILED', error_message = ?, finished_at = ?, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND provider_task_id IS NULL")
@@ -928,23 +928,6 @@ async function redispatchQueuedAiJobs(env: Env) {
     ...(thumbnails.results ?? []).map((row): ThumbnailJob => ({ type: 'thumbnail', tenantId: row.tenant_id, thumbnailId: row.id })),
   ];
   if (jobs.length) await dispatchProductionJobs(env, jobs);
-}
-
-async function handleProductionQueue(batch: MessageBatch<ProductionJob>, env: Env) {
-  for (const message of batch.messages) {
-    const job = message.body;
-    if (!job || (job.type !== 'title' && job.type !== 'titles' && job.type !== 'article' && job.type !== 'thumbnail' && job.type !== 'thumbnail-poll')) {
-      message.ack();
-      continue;
-    }
-    try {
-      const result = await runProductionJob(env, job);
-      if (result === 'busy' && !(await dispatchProductionJob(env, job, 5))) throw new Error('AI 任务队列不可用');
-    } catch (error) {
-      await markUnexpectedJobFailure(env, job, error);
-    }
-    message.ack();
-  }
 }
 
 export async function executeProductionJob(env: Env, job: ProductionJob): Promise<JobResult> {
@@ -990,7 +973,7 @@ function sqliteFlag(value: unknown) {
   return value === true || value === 1 || value === '1' ? 1 : 0;
 }
 
-async function getCategoryBoundary(db: D1Database, id: string, tenantId: string) {
+async function getCategoryBoundary(db: Database, id: string, tenantId: string) {
   return db.prepare('SELECT id, parent_id FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(id, tenantId).first<{ id: string; parent_id: string | null }>();
 }
 
@@ -1008,7 +991,7 @@ function channelBoundMessage(categoryName: string) {
   return `已绑定在「${categoryName}」`;
 }
 
-async function findBoundChannel(db: D1Database, tenantId: string, chatId: string, exceptId?: string) {
+async function findBoundChannel(db: Database, tenantId: string, chatId: string, exceptId?: string) {
   const row = await db.prepare(
     `SELECT channels.id, categories.name AS category_name
      FROM channels INNER JOIN categories ON categories.id = channels.category_id AND categories.tenant_id = channels.tenant_id
@@ -1018,7 +1001,7 @@ async function findBoundChannel(db: D1Database, tenantId: string, chatId: string
   return row;
 }
 
-async function listResources(db: D1Database, categoryId: string, tenantId: string, type: ResourceType) {
+async function listResources(db: Database, categoryId: string, tenantId: string, type: ResourceType) {
   const table = resourceTable[type];
   const order = type === 'buttons' ? 'sort_order ASC, updated_at DESC' : 'updated_at DESC';
   const result = await db.prepare(`SELECT * FROM ${table} WHERE category_id = ? AND tenant_id = ? ORDER BY ${order} LIMIT 200`).bind(categoryId, tenantId).all<Record<string, unknown>>();
@@ -1029,7 +1012,7 @@ async function listResources(db: D1Database, categoryId: string, tenantId: strin
   }));
 }
 
-async function listCategory(db: D1Database, categoryId: string, tenantId: string) {
+async function listCategory(db: Database, categoryId: string, tenantId: string) {
   const category = await db.prepare('SELECT * FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<Record<string, unknown>>();
   if (!category) return null;
   const [bots, buttons, channels, templates] = await Promise.all([
@@ -1038,7 +1021,7 @@ async function listCategory(db: D1Database, categoryId: string, tenantId: string
   return toCategory(category, { bots, buttons, channels, 'button-templates': templates });
 }
 
-async function deleteWorkspaceObjects(bucket: R2Bucket | undefined, workspaceId: string) {
+async function deleteWorkspaceObjects(bucket: ObjectStorage | undefined, workspaceId: string) {
   if (!bucket) return;
   let cursor: string | undefined;
   do {
@@ -1048,7 +1031,7 @@ async function deleteWorkspaceObjects(bucket: R2Bucket | undefined, workspaceId:
   } while (cursor);
 }
 
-async function writeGenerationLog(db: D1Database, tenantId: string, categoryId: string, stage: 'TITLE' | 'ARTICLE' | 'THUMBNAIL', status: 'SUCCESS' | 'FAILED', itemName: string | null, message: string) {
+async function writeGenerationLog(db: Database, tenantId: string, categoryId: string, stage: 'TITLE' | 'ARTICLE' | 'THUMBNAIL', status: 'SUCCESS' | 'FAILED', itemName: string | null, message: string) {
   await db.prepare('INSERT INTO generation_logs (id, tenant_id, category_id, stage, status, item_name, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(newId('log'), tenantId, categoryId, stage, status, itemName, message.slice(0, 500), now()).run();
 }
 
@@ -1062,7 +1045,7 @@ function normalizeTelegramChatReference(value: string) {
 
 async function verifyTelegramBot(token: string) {
   const response = await fetch(`https://api.telegram.org/bot${token}/getMe`);
-  const result = await response.json<{ ok: boolean; result?: { id: number; username?: string; first_name?: string }; description?: string }>();
+  const result = await response.json() as { ok: boolean; result?: { id: number; username?: string; first_name?: string }; description?: string };
   if (!response.ok || !result.ok || !result.result) {
     throw new Error(result.description || 'Bot Token 无效或 Telegram 无法访问');
   }
@@ -1078,10 +1061,10 @@ async function verifyBotChannelAdmin(token: string, chatId: string, username?: s
   const candidates = [...new Set([username ? normalizeTelegramChatReference(username) : '', normalizeTelegramChatReference(chatId)].filter(Boolean))];
   for (const candidate of candidates) {
     const chatResponse = await fetch(`https://api.telegram.org/bot${token}/getChat?chat_id=${encodeURIComponent(candidate)}`);
-    const chat = await chatResponse.json<{ ok: boolean; result?: { id: number; username?: string }; description?: string }>();
+    const chat = await chatResponse.json() as { ok: boolean; result?: { id: number; username?: string }; description?: string };
     if (!chatResponse.ok || !chat.ok || !chat.result) continue;
     const memberResponse = await fetch(`https://api.telegram.org/bot${token}/getChatMember?chat_id=${chat.result.id}&user_id=${me.id}`);
-    const member = await memberResponse.json<{ ok: boolean; result?: { status?: string }; description?: string }>();
+    const member = await memberResponse.json() as { ok: boolean; result?: { status?: string }; description?: string };
     if (!memberResponse.ok || !member.ok) throw new Error(member.description || '无法读取频道管理员信息');
     if (!['administrator', 'creator'].includes(member.result?.status ?? '')) throw new Error('机器人已找到频道，但不是频道管理员');
     return { chatId: String(chat.result.id), username: chat.result.username ?? username?.replace(/^@/, '') ?? null };
@@ -1093,7 +1076,7 @@ type TelegramChatMember = { status?: string } & Partial<Record<(typeof channelAd
 
 async function getTelegramChatMember(token: string, chatId: string, userId: number) {
   const response = await fetch(`https://api.telegram.org/bot${token}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${userId}`);
-  const result = await response.json<{ ok: boolean; result?: TelegramChatMember; description?: string }>();
+  const result = await response.json() as { ok: boolean; result?: TelegramChatMember; description?: string };
   return { response, result };
 }
 
@@ -1203,7 +1186,7 @@ async function telegramCall(token: string, method: string, body: BodyInit, json 
   }
   let result: { ok: boolean; description?: string };
   try {
-    result = await response.json<{ ok: boolean; description?: string }>();
+    result = await response.json() as { ok: boolean; description?: string };
   } catch {
     throw new Error(`Telegram 返回内容无法解析（HTTP ${response.status}）`);
   }
@@ -1521,7 +1504,7 @@ async function drainDuePublishes(env: Env) {
   }
 }
 
-async function canManageTenant(db: D1Database, tenantId: string, userId: string, isSuperAdmin: boolean) {
+async function canManageTenant(db: Database, tenantId: string, userId: string, isSuperAdmin: boolean) {
   if (isSuperAdmin) return true;
   const member = await db.prepare("SELECT role FROM tenant_members WHERE tenant_id = ? AND user_id = ? AND status = 'ACTIVE' LIMIT 1").bind(tenantId, userId).first<{ role: TenantRole }>();
   return Boolean(member && ['OWNER', 'ADMIN'].includes(member.role));
@@ -1854,7 +1837,7 @@ function registerApi(prefix: string) {
 
   app.post(`${prefix}/tenants`, async (c) => {
     const userId = c.get('userId');
-    if (!userId) return c.json({ error: 'unauthorized', message: '需要 Cloudflare Access 身份' }, 401);
+    if (!userId) return c.json({ error: 'unauthorized', message: '需要登录身份' }, 401);
     const parsed = z.object({ name: z.string().trim().min(2).max(80), slug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,49}$/).transform((value) => value.toLowerCase()) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '租户名称或 slug 格式不正确', details: parsed.error.flatten() }, 400);
     const tenantId = newId('tenant'); const timestamp = now();
@@ -2355,7 +2338,7 @@ function registerApi(prefix: string) {
     const parsed = z.object({ topic: z.string().trim().min(1).max(160), count: z.number().int().min(1).max(20), instruction: z.string().trim().max(500).optional(), fullPipeline: z.boolean().optional().default(false) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请输入主题并设置 1-20 个标题', details: parsed.error.flatten() }, 400);
     try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
-    const { topic, count, instruction, fullPipeline } = parsed.data; const timestamp = now(); const statements: D1PreparedStatement[] = [];
+    const { topic, count, instruction, fullPipeline } = parsed.data; const timestamp = now(); const statements: PreparedStatement[] = [];
     const titles: Array<Record<string, unknown>> = [];
     const titleIds: string[] = [];
     for (let index = 0; index < count; index += 1) {
@@ -2390,7 +2373,7 @@ function registerApi(prefix: string) {
     for (const row of existing.results ?? []) {
       if (!latest.has(row.title_id)) latest.set(row.title_id, { id: row.id, status: row.status });
     }
-    const timestamp = now(); const statements: D1PreparedStatement[] = []; const articles: Array<Record<string, unknown>> = [];
+    const timestamp = now(); const statements: PreparedStatement[] = []; const articles: Array<Record<string, unknown>> = [];
     const jobs: ArticleJob[] = [];
     for (const titleRow of readyTitles) {
       const titleId = String(titleRow.id);
@@ -2431,7 +2414,7 @@ function registerApi(prefix: string) {
       if (!latest.has(row.article_id)) latest.set(row.article_id, { id: row.id, status: row.status, providerTaskId: row.provider_task_id, providerStatus: row.provider_status });
     }
     const timestamp = now();
-    const statements: D1PreparedStatement[] = [];
+    const statements: PreparedStatement[] = [];
     const thumbnails: Array<Record<string, unknown>> = [];
     const jobs: ProductionJob[] = [];
     for (const articleRow of result.results ?? []) {
@@ -2646,16 +2629,7 @@ function registerApi(prefix: string) {
 registerApi('/api');
 registerApi('/api/v1');
 
-app.get('/health', (c) => c.json({ ok: true, service: 'tg-category-worker' }));
-
-export async function runScheduledTasks(env: Env) {
-  if (env.CACHE) await env.CACHE.put('last-cron', new Date().toISOString(), { expirationTtl: 3600 });
-  await recoverStaleTextJobs(env);
-  await recoverPendingThumbnailPolls(env);
-  await redispatchQueuedAiJobs(env);
-  await drainDuePublishes(env);
-  await drainDueAdPublishes(env);
-}
+app.get('/health', (c) => c.json({ ok: true, service: 'tg-channel-api' }));
 
 export async function runServerScheduledTasks(env: Env) {
   await recoverStaleTextJobs(env);
@@ -2664,9 +2638,4 @@ export async function runServerScheduledTasks(env: Env) {
   await drainDueAdPublishes(env);
 }
 
-export default {
-  fetch: app.fetch,
-  scheduled: async (_controller: ScheduledController, env: Env) => runScheduledTasks(env),
-  queue: handleProductionQueue,
-};
 export { app };

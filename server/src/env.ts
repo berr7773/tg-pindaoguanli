@@ -1,12 +1,12 @@
-import type { Env } from '../../worker/src/index.ts';
+import type { Env } from '../../core/src/index.ts';
 import { config } from './config.js';
 import { database } from './db.js';
 import { PostgresQueue } from './queue.js';
 import { createAssets } from './storage.js';
 
 export const env: Env = {
-  DB: database as unknown as D1Database,
+  DB: database,
   ENVIRONMENT: config.environment,
-  ASSETS: createAssets() as unknown as R2Bucket,
-  DELIVERY_QUEUE: new PostgresQueue() as unknown as Queue,
+  ASSETS: createAssets(),
+  DELIVERY_QUEUE: new PostgresQueue(),
 };

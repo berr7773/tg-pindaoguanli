@@ -2,17 +2,15 @@
   "name": "tg-category-console",
   "private": true,
   "description": "频道运营中心：两级分类管理 Telegram 机器人与频道，用 AI 生产并发布帖子。",
-  "workspaces": ["web", "worker", "server"],
+  "workspaces": ["web", "core", "server"],
   "scripts": {
     "dev": "npm run dev --workspace web",
     "dev:web": "npm run dev --workspace web",
-    "dev:worker": "npm run dev --workspace worker",
     "dev:server": "npm run dev:api --workspace server",
     "dev:ai-worker": "npm run dev:worker --workspace server",
     "dev:scheduler": "npm run dev:scheduler --workspace server",
     "db:migrate:server": "npm run db:migrate --workspace server",
-    "build": "npm run build --workspace web && npm run typecheck --workspace worker && npm run build --workspace server",
-    "typecheck": "npm run typecheck --workspace web && npm run typecheck --workspace worker && npm run typecheck --workspace server",
-    "deploy": "npm run build --workspace web && npm run deploy --workspace worker"
+    "build": "npm run build --workspace web && npm run typecheck --workspace core && npm run build --workspace server",
+    "typecheck": "npm run typecheck --workspace web && npm run typecheck --workspace core && npm run typecheck --workspace server"
   }
 }

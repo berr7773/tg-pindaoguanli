@@ -26,9 +26,10 @@ class LocalAssets {
   async get(key: string) {
     try {
       const body = await readFile(localFile(key));
+      const arrayBuffer = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer;
       return {
-        body,
-        arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer,
+        body: arrayBuffer,
+        arrayBuffer: async () => arrayBuffer,
         httpMetadata: { contentType: 'image/png', cacheControl: 'private, max-age=3600' },
       };
     } catch (error) {
@@ -99,9 +100,10 @@ class S3Assets {
       const response = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
       if (!response.Body) return null;
       const body = Buffer.from(await response.Body.transformToByteArray());
+      const arrayBuffer = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer;
       return {
-        body,
-        arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer,
+        body: arrayBuffer,
+        arrayBuffer: async () => arrayBuffer,
         httpMetadata: { contentType: response.ContentType, cacheControl: response.CacheControl },
       };
     } catch (error) {

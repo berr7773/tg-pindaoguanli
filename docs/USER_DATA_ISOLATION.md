@@ -5,13 +5,13 @@
 - 系统里没有任何账号时，打开后台会走「初始化总控」。第一个账号写入 `platform_admins`。
 - 普通用户用账号密码登录，只能看到自己的分类、机器人、按钮模板、频道、AI 产物和日志。
 - 总控可在「用户管理」中新建、编辑、删除用户，并用右上角选择器进入任意用户的数据空间。
-- 删除用户是硬删除：账号、会话、数据空间、全部业务数据和 R2 缩略图都会去掉，不能恢复。
+- 删除用户是硬删除：账号、会话、数据空间、全部业务数据和对应的 R2 缩略图都会去掉，不能恢复。
 
 ## 数据边界
 
 `user_accounts.workspace_id` 与私有空间一对一。业务表用内部字段 `tenant_id` 分区；这是实现细节，界面上叫数据空间，不再做「租户」产品概念。
 
-分类和资源的读写都带当前空间 ID。普通用户即使改 `X-Tenant-Id`，Worker 也会返回 `403 workspace_forbidden`。只有总控能切换空间。
+分类和资源的读写都带当前空间 ID。普通用户即使改 `X-Tenant-Id`，API 也会返回 `403 workspace_forbidden`。只有总控能切换空间。
 
 ## 账号接口
 
@@ -28,4 +28,4 @@
 
 ## 密码与会话
 
-密码用 PBKDF2-SHA-256、随机盐、100,000 次迭代（Cloudflare Workers 线上上限）。登录成功后发 `HttpOnly`、`SameSite=Lax` 的 `tg_session`；生产环境另加 `Secure`。Cookie 有效期 7 天。
+密码用 PBKDF2-SHA-256、随机盐、100,000 次迭代。登录成功后发 `HttpOnly`、`SameSite=Lax` 的 `tg_session`；生产环境另加 `Secure`。Cookie 有效期 7 天。

@@ -2,7 +2,6 @@ node_modules/
 web/dist/
 server/dist/
 server/data/
-worker/.wrangler/
 .DS_Store
 *.log
 .env
