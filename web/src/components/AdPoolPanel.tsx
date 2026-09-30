@@ -38,7 +38,7 @@ function poolSummary(pool: AdPoolSettings) {
   if (!pool.enabled) return '广告池自动推送已关闭，只手动发布。';
   const last = pool.lastPublishedAt ? new Date(pool.lastPublishedAt).toLocaleString() : '尚未推送';
   const next = pool.nextEligibleAt ? new Date(pool.nextEligibleAt).toLocaleString() : '现在';
-  return `每 ${pool.intervalDays} 天向本分类已收录且启用的频道推送一条启用中的广告 · 上次 ${last} · 下一次最早 ${next}`;
+  return `每 ${pool.intervalHours} 小时向本分类已收录且启用的频道推送一条启用中的广告 · 上次 ${last} · 下一次最早 ${next}`;
 }
 
 export default function AdPoolPanel({
@@ -56,7 +56,7 @@ export default function AdPoolPanel({
   const [savingPost, setSavingPost] = useState(false);
   const [publishingId, setPublishingId] = useState<string>();
   const [posts, setPosts] = useState<AdPost[]>([]);
-  const [pool, setPool] = useState<AdPoolSettings>({ enabled: false, intervalDays: 7, lastPublishedAt: null, nextEligibleAt: null });
+  const [pool, setPool] = useState<AdPoolSettings>({ enabled: false, intervalHours: 168, lastPublishedAt: null, nextEligibleAt: null });
   const [channels, setChannels] = useState<ComposedPost['channels']>([]);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<AdPost>();
@@ -80,12 +80,12 @@ export default function AdPoolPanel({
     void load();
   }, [category.id, category.channels, refreshToken]);
 
-  async function changePool(input: { enabled?: boolean; intervalDays?: number }) {
+  async function changePool(input: { enabled?: boolean; intervalHours?: number }) {
     setSavingPool(true);
     try {
       const next = await saveAdPool(category.id, input);
       setPool(next);
-      message.success(next.enabled ? `已开启，每 ${next.intervalDays} 天推送一次` : '已关闭自动推送');
+      message.success(next.enabled ? `已开启，每 ${next.intervalHours} 小时推送一次` : '已关闭自动推送');
     } catch (error) {
       message.error(error instanceof Error ? error.message : '广告池设置保存失败');
     } finally {
@@ -186,8 +186,8 @@ export default function AdPoolPanel({
           </Space>
           <Space size={8}>
             <Text>每隔</Text>
-            <InputNumber min={1} max={90} value={pool.intervalDays} disabled={savingPool} onChange={(value) => { if (value) void changePool({ intervalDays: value }); }} />
-            <Text>天推送一次</Text>
+            <InputNumber min={1} max={2160} precision={0} value={pool.intervalHours} disabled={savingPool} onChange={(value) => { if (value) void changePool({ intervalHours: value }); }} />
+            <Text>小时推送一次</Text>
           </Space>
           <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor()}>新增广告帖</Button>
         </Space>

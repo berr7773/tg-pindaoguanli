@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { pool } from './db.js';
 
-const migrationId = '0001_server_schema';
-const migrationPath = fileURLToPath(new URL('../sql/0001_schema.sql', import.meta.url));
+const migrations = [
+  { id: '0001_server_schema', file: '0001_schema.sql' },
+  { id: '0002_ad_interval_hours', file: '0002_ad_interval_hours.sql' },
+];
 const client = await pool.connect();
 
 try {
@@ -12,21 +13,23 @@ try {
     id TEXT PRIMARY KEY,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
-  const applied = await client.query('SELECT id FROM server_migrations WHERE id = $1', [migrationId]);
-  if (!applied.rowCount) {
-    const sql = await readFile(migrationPath, 'utf8');
-    await client.query('BEGIN');
-    try {
-      await client.query(sql);
-      await client.query('INSERT INTO server_migrations (id) VALUES ($1)', [migrationId]);
-      await client.query('COMMIT');
-      console.log(`已应用数据库迁移 ${migrationId}`);
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
+  for (const migration of migrations) {
+    const applied = await client.query('SELECT id FROM server_migrations WHERE id = $1', [migration.id]);
+    if (!applied.rowCount) {
+      const sql = await readFile(new URL(`../sql/${migration.file}`, import.meta.url), 'utf8');
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query('INSERT INTO server_migrations (id) VALUES ($1)', [migration.id]);
+        await client.query('COMMIT');
+        console.log(`已应用数据库迁移 ${migration.id}`);
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
+    } else {
+      console.log(`数据库迁移 ${migration.id} 已存在`);
     }
-  } else {
-    console.log(`数据库迁移 ${migrationId} 已存在`);
   }
 } finally {
   await client.query('SELECT pg_advisory_unlock($1)', [1_734_221_908]).catch(() => undefined);

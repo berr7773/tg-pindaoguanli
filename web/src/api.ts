@@ -158,7 +158,7 @@ export async function getAdPool(categoryId: string): Promise<{ data: AdPost[]; p
   return request(`/api/categories/${encodeURIComponent(categoryId)}/ads`);
 }
 
-export async function saveAdPool(categoryId: string, input: { enabled?: boolean; intervalDays?: number }): Promise<AdPoolSettings> {
+export async function saveAdPool(categoryId: string, input: { enabled?: boolean; intervalHours?: number }): Promise<AdPoolSettings> {
   const payload = await request<{ data: AdPoolSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-pool`, { method: 'PATCH', body: JSON.stringify(input) });
   return payload.data;
 }

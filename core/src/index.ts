@@ -1312,11 +1312,11 @@ async function publishAdPost(env: Env, tenantId: string, categoryId: string, adI
 }
 
 async function drainDueAdPublishes(env: Env) {
-  const categories = await env.DB.prepare("SELECT id, tenant_id, ad_interval_days, ad_last_published_at FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND ad_pool_enabled = 1 AND ad_interval_days > 0").all<{ id: string; tenant_id: string; ad_interval_days: number; ad_last_published_at: string | null }>();
+  const categories = await env.DB.prepare("SELECT id, tenant_id, ad_interval_hours, ad_last_published_at FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND ad_pool_enabled = 1 AND ad_interval_hours > 0").all<{ id: string; tenant_id: string; ad_interval_hours: number; ad_last_published_at: string | null }>();
   for (const category of categories.results ?? []) {
-    const days = Number(category.ad_interval_days ?? 0);
-    if (days <= 0) continue;
-    if (category.ad_last_published_at && Date.now() - Date.parse(category.ad_last_published_at) < days * 24 * 60 * 60 * 1000) continue;
+    const intervalHours = Number(category.ad_interval_hours ?? 0);
+    if (intervalHours <= 0) continue;
+    if (category.ad_last_published_at && Date.now() - Date.parse(category.ad_last_published_at) < intervalHours * 60 * 60 * 1000) continue;
     const ad = await env.DB.prepare("SELECT id, name FROM ad_posts WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY last_published_at ASC, created_at ASC LIMIT 1").bind(category.id, category.tenant_id).first<{ id: string; name: string }>();
     if (!ad) continue;
     const result = await publishAdPost(env, category.tenant_id, category.id, ad.id);
@@ -2215,17 +2215,17 @@ function registerApi(prefix: string) {
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
     const [rows, settings, channels] = await Promise.all([
       c.env.DB.prepare('SELECT * FROM ad_posts WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 100').bind(categoryId, tenantId).all<Record<string, unknown>>(),
-      c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_days, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_days: number; ad_last_published_at: string | null }>(),
+      c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_hours, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_hours: number; ad_last_published_at: string | null }>(),
       c.env.DB.prepare("SELECT name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 1 AND status = 'ACTIVE' ORDER BY updated_at DESC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
     ]);
     const enabled = Number(settings?.ad_pool_enabled ?? 0) === 1;
-    const intervalDays = Math.max(0, Number(settings?.ad_interval_days ?? 7));
+    const intervalHours = Math.max(0, Number(settings?.ad_interval_hours ?? 168));
     const lastPublishedAt = settings?.ad_last_published_at ?? null;
-    const nextEligibleAt = enabled && intervalDays > 0 ? nextPublishAt(lastPublishedAt, intervalDays * 24) : null;
+    const nextEligibleAt = enabled && intervalHours > 0 ? nextPublishAt(lastPublishedAt, intervalHours) : null;
     const targets = (channels.results ?? []).map((row) => ({ name: String(row.name), username: row.username ? String(row.username) : null, chatId: String(row.chat_id) }));
     return c.json({
       data: (rows.results ?? []).map(mapAdPost),
-      pool: { enabled, intervalDays, lastPublishedAt, nextEligibleAt },
+      pool: { enabled, intervalHours, lastPublishedAt, nextEligibleAt },
       channels: targets,
     });
   });
@@ -2235,20 +2235,20 @@ function registerApi(prefix: string) {
     const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
-    const parsed = z.object({ enabled: z.boolean().optional(), intervalDays: z.number().int().min(1).max(90).optional() }).safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请设置是否开启，以及 1-90 天的推送间隔', details: parsed.error.flatten() }, 400);
-    if (parsed.data.enabled === undefined && parsed.data.intervalDays === undefined) return c.json({ error: 'invalid_request', message: '没有要更新的广告池设置' }, 400);
+    const parsed = z.object({ enabled: z.boolean().optional(), intervalHours: z.number().int().min(1).max(2160).optional() }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请设置是否开启，以及 1-2160 小时的推送间隔', details: parsed.error.flatten() }, 400);
+    if (parsed.data.enabled === undefined && parsed.data.intervalHours === undefined) return c.json({ error: 'invalid_request', message: '没有要更新的广告池设置' }, 400);
     const updates: string[] = []; const values: unknown[] = [];
     if (parsed.data.enabled !== undefined) { updates.push('ad_pool_enabled = ?'); values.push(parsed.data.enabled ? 1 : 0); }
-    if (parsed.data.intervalDays !== undefined) { updates.push('ad_interval_days = ?'); values.push(parsed.data.intervalDays); }
+    if (parsed.data.intervalHours !== undefined) { updates.push('ad_interval_hours = ?'); values.push(parsed.data.intervalHours); }
     updates.push('updated_at = ?');
     values.push(now(), categoryId, tenantId);
     await c.env.DB.prepare(`UPDATE categories SET ${updates.join(', ')} WHERE id = ? AND tenant_id = ?`).bind(...values).run();
-    const settings = await c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_days, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_days: number; ad_last_published_at: string | null }>();
+    const settings = await c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_hours, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_hours: number; ad_last_published_at: string | null }>();
     const enabled = Number(settings?.ad_pool_enabled ?? 0) === 1;
-    const intervalDays = Math.max(0, Number(settings?.ad_interval_days ?? 7));
+    const intervalHours = Math.max(0, Number(settings?.ad_interval_hours ?? 168));
     const lastPublishedAt = settings?.ad_last_published_at ?? null;
-    return c.json({ data: { enabled, intervalDays, lastPublishedAt, nextEligibleAt: enabled && intervalDays > 0 ? nextPublishAt(lastPublishedAt, intervalDays * 24) : null } });
+    return c.json({ data: { enabled, intervalHours, lastPublishedAt, nextEligibleAt: enabled && intervalHours > 0 ? nextPublishAt(lastPublishedAt, intervalHours) : null } });
   });
 
   app.post(`${prefix}/categories/:categoryId/ads`, async (c) => {

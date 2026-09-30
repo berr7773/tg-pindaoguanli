@@ -216,7 +216,7 @@ export interface AdPost {
 
 export interface AdPoolSettings {
   enabled: boolean;
-  intervalDays: number;
+  intervalHours: number;
   lastPublishedAt: string | null;
   nextEligibleAt: string | null;
 }
