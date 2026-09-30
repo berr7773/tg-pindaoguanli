@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Alert, App, Avatar, Button, Col, Empty, Form, Input, InputNumber, List, Modal, Popconfirm, Row, Space, Switch, Tag, Typography } from 'antd';
-import { DeleteOutlined, EditOutlined, NotificationOutlined, PlusOutlined, SendOutlined } from '@ant-design/icons';
+import { DeleteOutlined, EditOutlined, NotificationOutlined, PlusOutlined, SaveOutlined, SendOutlined } from '@ant-design/icons';
 import { createAdPost, deleteAdPost, describePublishResult, getAdPool, publishAdPost, saveAdPool, updateAdPost } from '../api';
 import type { AdPoolSettings, AdPost, Category, ComposedPost } from '../types';
 import { TelegramButtonGrid } from './TelegramButtonGrid';
@@ -57,6 +57,7 @@ export default function AdPoolPanel({
   const [publishingId, setPublishingId] = useState<string>();
   const [posts, setPosts] = useState<AdPost[]>([]);
   const [pool, setPool] = useState<AdPoolSettings>({ enabled: false, intervalHours: 168, lastPublishedAt: null, nextEligibleAt: null });
+  const [intervalHoursDraft, setIntervalHoursDraft] = useState<number | null>(168);
   const [channels, setChannels] = useState<ComposedPost['channels']>([]);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<AdPost>();
@@ -68,6 +69,7 @@ export default function AdPoolPanel({
       const result = await getAdPool(category.id);
       setPosts(result.data);
       setPool(result.pool);
+      setIntervalHoursDraft(result.pool.intervalHours);
       setChannels(result.channels);
     } catch (error) {
       message.error(error instanceof Error ? error.message : '广告池加载失败');
@@ -85,7 +87,12 @@ export default function AdPoolPanel({
     try {
       const next = await saveAdPool(category.id, input);
       setPool(next);
-      message.success(next.enabled ? `已开启，每 ${next.intervalHours} 小时推送一次` : '已关闭自动推送');
+      if (input.intervalHours !== undefined) {
+        setIntervalHoursDraft(next.intervalHours);
+        message.success(`推送频次已保存：每 ${next.intervalHours} 小时一次`);
+      } else {
+        message.success(next.enabled ? `已开启，每 ${next.intervalHours} 小时推送一次` : '已关闭自动推送');
+      }
     } catch (error) {
       message.error(error instanceof Error ? error.message : '广告池设置保存失败');
     } finally {
@@ -168,6 +175,8 @@ export default function AdPoolPanel({
   const imageUrl = Form.useWatch('imageUrl', form);
   const content = Form.useWatch('content', form);
   const buttons = Form.useWatch('buttons', form) ?? [];
+  const intervalHoursValid = intervalHoursDraft !== null && Number.isInteger(intervalHoursDraft) && intervalHoursDraft >= 1 && intervalHoursDraft <= 2160;
+  const intervalHoursChanged = intervalHoursValid && intervalHoursDraft !== pool.intervalHours;
 
   return (
     <div className="ad-pool">
@@ -186,8 +195,9 @@ export default function AdPoolPanel({
           </Space>
           <Space size={8}>
             <Text>每隔</Text>
-            <InputNumber min={1} max={2160} precision={0} value={pool.intervalHours} disabled={savingPool} onChange={(value) => { if (value) void changePool({ intervalHours: value }); }} />
+            <InputNumber min={1} max={2160} precision={0} value={intervalHoursDraft} disabled={savingPool} onChange={setIntervalHoursDraft} />
             <Text>小时推送一次</Text>
+            <Button icon={<SaveOutlined />} loading={savingPool} disabled={!intervalHoursChanged} onClick={() => { if (intervalHoursValid) void changePool({ intervalHours: intervalHoursDraft }); }}>保存频次</Button>
           </Space>
           <Button type="primary" icon={<PlusOutlined />} onClick={() => openEditor()}>新增广告帖</Button>
         </Space>
