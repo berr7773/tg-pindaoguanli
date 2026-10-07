@@ -240,6 +240,9 @@ const telegramSystemPrompt = `你是中文 Telegram 频道编辑，只输出要�
 - 命令或配置单独成行
 - 最多一个完整 URL；链接按钮由系统另附，不要写「点击链接」`;
 
+const titleSystemPrompt = `你是中文 Telegram 频道标题编辑。严格按照用户要求生成标题。
+只返回一个合法的 JSON 字符串数组，不要解释、不要 Markdown、不要代码围栏，也不要返回对象。`;
+
 const formatGuides: Record<ContentFormat, string> = {
   BRIEF: '体裁：结论短讯。正文 180-240 字，2-3 段。第一句给判断，后面只留证据和一句行动。',
   STEPS: '体裁：实操步骤。正文 220-320 字。每步一个动作，带控制台路径或命令，不写原理课。',
@@ -290,12 +293,36 @@ function sanitizeTelegramText(text: string) {
 }
 
 function parseTitleList(raw: string, count: number) {
-  try {
-    const parsed = JSON.parse(sanitizeTelegramText(raw).replace(/^```json\s*|\s*```$/g, ''));
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => item.trim()).slice(0, count) : null;
-  } catch {
-    return null;
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const normalize = (items: unknown[]) => items
+    .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+    .map((item) => item.trim().replace(/^['"“”]+|['"“”]+$/g, ''))
+    .filter(Boolean)
+    .slice(0, count);
+  const parseJson = (value: string) => {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (Array.isArray(parsed)) return normalize(parsed);
+      if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { titles?: unknown }).titles)) {
+        return normalize((parsed as { titles: unknown[] }).titles);
+      }
+      if (typeof parsed === 'string') return normalize([parsed]);
+    } catch {
+      return [];
+    }
+    return [];
+  };
+  const exact = parseJson(cleaned);
+  if (exact.length) return exact;
+  const arrayStart = cleaned.indexOf('[');
+  const arrayEnd = cleaned.lastIndexOf(']');
+  if (arrayStart >= 0 && arrayEnd > arrayStart) {
+    const embedded = parseJson(cleaned.slice(arrayStart, arrayEnd + 1));
+    if (embedded.length) return embedded;
   }
+  return normalize(cleaned.split(/\r?\n/).map((line) => line
+    .replace(/^\s*(?:[-*•]|\d+[.、)])\s*/, '')
+    .trim()).filter(Boolean));
 }
 
 const AI_TEXT_TIMEOUT_MS = 2 * 60_000;
@@ -343,7 +370,13 @@ async function generateTitleList(runtime: AiRuntime, ctx: PromptContext, topic: 
     override ? `本期覆盖（仅此批，不可放宽禁写）：${override}` : '',
     `请生成 ${count} 个不重复的中文标题，每个 18-32 字，带具体对象和结果，禁止「全面解析」「深度思考」和同构句式。只返回 JSON 字符串数组，不要 Markdown。`,
   ].filter(Boolean).join('\n');
-  return parseTitleList(await aiText(runtime, buildGenerationPrompt(ctx, task)), count);
+  const raw = await aiText(runtime, buildGenerationPrompt(ctx, task), titleSystemPrompt);
+  const titles = parseTitleList(raw, count);
+  if (!titles.length) {
+    const preview = raw.replace(/\s+/g, ' ').trim().slice(0, 160);
+    throw new Error(preview ? `阿里云文本模型返回的标题格式无法解析：${preview}` : '阿里云文本模型没有返回有效标题');
+  }
+  return titles;
 }
 
 async function generateArticleBody(runtime: AiRuntime, ctx: PromptContext, title: string, topic: string, override?: string) {
