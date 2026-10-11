@@ -361,7 +361,7 @@ export default function App() {
     finally { setAiSettingsLoading(false); }
   }
 
-  async function addAiKey(values: { textBaseUrl: string; imageBaseUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function addAiKey(values: { textApiUrl: string; textApiKey: string; imageApiUrl: string; imageApiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await createAiApiKey(values);
       setAiSettings(await getAiSettings());
@@ -372,7 +372,7 @@ export default function App() {
     }
   }
 
-  async function editAiKey(keyId: string, values: { textBaseUrl?: string; imageBaseUrl?: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function editAiKey(keyId: string, values: { textApiUrl?: string; textApiKey?: string; imageApiUrl?: string; imageApiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await updateAiApiKey(keyId, values);
       setAiSettings(await getAiSettings());

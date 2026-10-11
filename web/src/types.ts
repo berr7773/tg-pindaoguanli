@@ -129,9 +129,10 @@ export interface AiSettings {
 
 export interface AiApiKey {
   id: string;
-  textBaseUrl: string;
-  imageBaseUrl: string;
-  keyHint: string;
+  textApiUrl: string;
+  textKeyHint: string;
+  imageApiUrl: string;
+  imageKeyHint: string;
   maxConcurrency: number;
   runningCount: number;
   availableConcurrency: number;
