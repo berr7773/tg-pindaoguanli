@@ -20,7 +20,7 @@ export const config = {
   databasePoolSize: Math.min(positiveInteger(process.env.DATABASE_POOL_SIZE, 20), 100),
   workerConcurrency: Math.min(positiveInteger(process.env.AI_WORKER_CONCURRENCY, 20), 200),
   workerPollMs: positiveInteger(process.env.AI_WORKER_POLL_MS, 500),
-  jobLeaseSeconds: positiveInteger(process.env.AI_JOB_LEASE_SECONDS, 300),
+  jobLeaseSeconds: Math.max(positiveInteger(process.env.AI_JOB_LEASE_SECONDS, 900), 900),
   busyDelaySeconds: positiveInteger(process.env.AI_BUSY_DELAY_SECONDS, 5),
   schedulerIntervalSeconds: Math.max(positiveInteger(process.env.SCHEDULER_INTERVAL_SECONDS, 120), 15),
   storageDriver: process.env.STORAGE_DRIVER === 's3' ? 's3' as const : 'local' as const,

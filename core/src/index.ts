@@ -164,20 +164,32 @@ app.use('*', async (c, next) => {
 
 function now() { return new Date().toISOString(); }
 function newId(prefix: string) { return `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`; }
-type AiCommonSettings = { text_model: string; image_model: string; thumbnail_width: number; thumbnail_height: number };
+type TextProtocol = 'OPENAI_CHAT' | 'ANTHROPIC_MESSAGES' | 'GOOGLE_GEMINI';
+type ImageProtocol = 'OPENAI_IMAGES' | 'GOOGLE_GEMINI' | 'ALIYUN_DASHSCOPE';
+type AiCommonSettings = { thumbnail_width: number; thumbnail_height: number };
 type AiKeyLease = { id: string; max_concurrency: number; running_count: number };
-type AiRuntime = AiCommonSettings & { text_api_url: string; text_api_key: string; image_api_url: string; image_api_key: string; key_id: string };
+type AiRuntime = AiCommonSettings & {
+  text_api_url: string;
+  text_api_key: string;
+  text_protocol: TextProtocol;
+  text_model: string;
+  image_api_url: string;
+  image_api_key: string;
+  image_protocol: ImageProtocol;
+  image_model: string;
+  key_id: string;
+};
 
 async function getTenantAiSettings(env: Env, tenantId: string) {
-  const settings = await env.DB.prepare('SELECT text_model, image_model, thumbnail_width, thumbnail_height FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
+  const settings = await env.DB.prepare('SELECT thumbnail_width, thumbnail_height FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
     .bind(tenantId).first<AiCommonSettings>();
-  if (!settings?.text_model || !settings.image_model) throw new Error('请先完成当前租户的 AI 公共配置');
+  if (!settings) throw new Error('请先完成当前租户的 AI 公共配置');
   return settings;
 }
 
 async function ensureTenantAiReady(env: Env, tenantId: string) {
   await getTenantAiSettings(env, tenantId);
-  const key = await env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status = 'ACTIVE' AND text_api_key <> '' AND text_api_url <> '' AND image_api_key <> '' AND image_api_url <> '' LIMIT 1")
+  const key = await env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status = 'ACTIVE' AND text_api_key <> '' AND text_api_url <> '' AND text_model <> '' AND text_protocol <> '' AND image_api_key <> '' AND image_api_url <> '' AND image_model <> '' AND image_protocol <> '' LIMIT 1")
     .bind(tenantId).first<{ id: string }>();
   if (!key) throw new Error('请先添加并启用 AI API Key');
 }
@@ -191,7 +203,7 @@ function maskApiKey(apiKey: string) {
 async function reserveAiKey(env: Env, tenantId: string): Promise<AiKeyLease | null> {
   const candidates = await env.DB.prepare(`SELECT id, max_concurrency, running_count
     FROM ai_api_keys
-    WHERE tenant_id = ? AND status = 'ACTIVE' AND text_api_key <> '' AND text_api_url <> '' AND image_api_key <> '' AND image_api_url <> '' AND running_count < max_concurrency
+    WHERE tenant_id = ? AND status = 'ACTIVE' AND text_api_key <> '' AND text_api_url <> '' AND text_model <> '' AND text_protocol <> '' AND image_api_key <> '' AND image_api_url <> '' AND image_model <> '' AND image_protocol <> '' AND running_count < max_concurrency
     ORDER BY (running_count * 1.0 / max_concurrency) ASC,
       CASE WHEN last_assigned_at IS NULL THEN 0 ELSE 1 END ASC,
       last_assigned_at ASC, created_at ASC
@@ -213,11 +225,11 @@ async function releaseAiKey(env: Env, tenantId: string, keyId: string) {
 async function loadAiRuntime(env: Env, tenantId: string, keyId: string): Promise<AiRuntime> {
   const [settings, key] = await Promise.all([
     getTenantAiSettings(env, tenantId),
-    env.DB.prepare("SELECT id, text_api_url, text_api_key, image_api_url, image_api_key FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' AND text_api_key <> '' AND text_api_url <> '' AND image_api_key <> '' AND image_api_url <> '' LIMIT 1")
-      .bind(keyId, tenantId).first<{ id: string; text_api_url: string; text_api_key: string; image_api_url: string; image_api_key: string }>(),
+    env.DB.prepare("SELECT id, text_api_url, text_api_key, text_protocol, text_model, image_api_url, image_api_key, image_protocol, image_model FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' AND text_api_key <> '' AND text_api_url <> '' AND text_model <> '' AND text_protocol <> '' AND image_api_key <> '' AND image_api_url <> '' AND image_model <> '' AND image_protocol <> '' LIMIT 1")
+      .bind(keyId, tenantId).first<{ id: string; text_api_url: string; text_api_key: string; text_protocol: TextProtocol; text_model: string; image_api_url: string; image_api_key: string; image_protocol: ImageProtocol; image_model: string }>(),
   ]);
   if (!key) throw new Error('任务使用的 AI API Key 不存在');
-  return { ...settings, text_api_url: key.text_api_url, text_api_key: key.text_api_key, image_api_url: key.image_api_url, image_api_key: key.image_api_key, key_id: key.id };
+  return { ...settings, ...key, key_id: key.id };
 }
 type ContentFormat = 'BRIEF' | 'STEPS' | 'PITFALLS' | 'COMPARE' | 'TROUBLESHOOT';
 type PromptContext = {
@@ -327,36 +339,76 @@ function parseTitleList(raw: string, count: number) {
 const AI_TEXT_TIMEOUT_MS = 2 * 60_000;
 const AI_TEXT_LEASE_MS = 4 * 60_000;
 
+function providerErrorMessage(payload: unknown) {
+  if (!payload || typeof payload !== 'object') return '';
+  const value = payload as {
+    error?: { message?: unknown; type?: unknown } | string;
+    message?: unknown;
+    msg?: unknown;
+    code?: unknown;
+  };
+  if (typeof value.error === 'string') return value.error;
+  if (value.error && typeof value.error.message === 'string') return value.error.message;
+  if (typeof value.message === 'string') return value.message;
+  if (typeof value.msg === 'string') return value.msg;
+  if (typeof value.code === 'string') return value.code;
+  return '';
+}
+
+function textFromProvider(payload: unknown, protocol: TextProtocol) {
+  if (!payload || typeof payload !== 'object') return '';
+  if (protocol === 'ANTHROPIC_MESSAGES') {
+    const content = (payload as { content?: Array<{ type?: string; text?: string }> }).content ?? [];
+    return content.filter((part) => part.type === 'text' && part.text).map((part) => part.text).join('\n').trim();
+  }
+  if (protocol === 'GOOGLE_GEMINI') {
+    const parts = (payload as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }).candidates?.[0]?.content?.parts ?? [];
+    return parts.map((part) => part.text ?? '').join('\n').trim();
+  }
+  const content = (payload as { choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> } }> }).choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content.trim();
+  return (content ?? []).map((part) => part.text ?? '').join('\n').trim();
+}
+
 async function aiText(runtime: AiRuntime, user: string, system = telegramSystemPrompt) {
   const disableThinking = /^qwen3\.[5-8]-(?:flash|plus|max)(?:-|$)/i.test(runtime.text_model);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), AI_TEXT_TIMEOUT_MS);
   try {
-    const response = await fetch(runtime.text_api_url, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${runtime.text_api_key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    let body: unknown;
+    if (runtime.text_protocol === 'ANTHROPIC_MESSAGES') {
+      headers['x-api-key'] = runtime.text_api_key;
+      headers['anthropic-version'] = '2023-06-01';
+      body = { model: runtime.text_model, max_tokens: 4096, system, messages: [{ role: 'user', content: user }] };
+    } else if (runtime.text_protocol === 'GOOGLE_GEMINI') {
+      headers['x-goog-api-key'] = runtime.text_api_key;
+      body = { systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: user }] }] };
+    } else {
+      headers.authorization = `Bearer ${runtime.text_api_key}`;
+      body = {
         model: runtime.text_model,
         messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
         stream: false,
         ...(disableThinking ? { enable_thinking: false } : {}),
-      }),
+      };
+    }
+    const response = await fetch(runtime.text_api_url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
-    const payload = await response.json().catch(() => ({})) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      error?: { message?: string };
-      message?: string;
-    };
+    const payload = await response.json().catch(() => ({})) as unknown;
     if (!response.ok) {
-      const detail = payload.error?.message || payload.message;
-      throw new Error(detail ? `阿里云文本模型调用失败（${response.status}）：${detail}` : `阿里云文本模型调用失败（${response.status}）`);
+      const detail = providerErrorMessage(payload);
+      throw new Error(detail ? `文本模型调用失败（${response.status}）：${detail}` : `文本模型调用失败（${response.status}）`);
     }
-    const content = payload.choices?.[0]?.message?.content?.trim() ?? '';
-    if (!content) throw new Error('阿里云文本模型返回了空内容');
+    const content = textFromProvider(payload, runtime.text_protocol);
+    if (!content) throw new Error('文本模型返回了空内容，请检查接口协议和模型名称');
     return content;
   } catch (error) {
-    if (controller.signal.aborted) throw new Error('阿里云文本模型响应超过 2 分钟，请手动重试');
+    if (controller.signal.aborted) throw new Error('文本模型响应超过 2 分钟，请手动重试');
     throw error;
   } finally {
     clearTimeout(timeoutId);
@@ -373,7 +425,7 @@ async function generateTitleList(runtime: AiRuntime, ctx: PromptContext, topic: 
   const titles = parseTitleList(raw, count);
   if (!titles.length) {
     const preview = raw.replace(/\s+/g, ' ').trim().slice(0, 160);
-    throw new Error(preview ? `阿里云文本模型返回的标题格式无法解析：${preview}` : '阿里云文本模型没有返回有效标题');
+    throw new Error(preview ? `文本模型返回的标题格式无法解析：${preview}` : '文本模型没有返回有效标题');
   }
   return titles;
 }
@@ -386,7 +438,7 @@ async function generateArticleBody(runtime: AiRuntime, ctx: PromptContext, title
     '请写一篇可直接发到 Telegram 频道的正文，180-320 字。不要 Markdown。',
   ].filter(Boolean).join('\n');
   const content = sanitizeTelegramText(await aiText(runtime, buildGenerationPrompt(ctx, task)));
-  if (!content) throw new Error('阿里云文本模型返回了空内容');
+  if (!content) throw new Error('文本模型返回了空内容');
   return content;
 }
 
@@ -478,10 +530,113 @@ async function queryAliyunImageTask(runtime: AiRuntime, taskId: string) {
   };
 }
 
-async function downloadGeneratedImage(url: string) {
+type GeneratedImage = { buffer: ArrayBuffer; contentType: string };
+
+function decodeBase64Image(value: string, contentType = 'image/png'): GeneratedImage {
+  const binary = atob(value.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return { buffer: bytes.buffer, contentType };
+}
+
+function decodeImageDataUrl(value: string): GeneratedImage | null {
+  const match = value.match(/^data:(image\/[\w+.-]+);base64,(.+)$/is);
+  return match ? decodeBase64Image(match[2], match[1]) : null;
+}
+
+async function downloadGeneratedImage(url: string): Promise<GeneratedImage> {
+  const embedded = decodeImageDataUrl(url);
+  if (embedded) return embedded;
   const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-  if (!response.ok) throw new Error(`下载阿里云生成图片失败（${response.status}）`);
-  return response.arrayBuffer();
+  if (!response.ok) throw new Error(`下载生成图片失败（${response.status}）`);
+  const contentType = response.headers.get('content-type')?.split(';')[0] || 'image/png';
+  return { buffer: await response.arrayBuffer(), contentType: contentType.startsWith('image/') ? contentType : 'image/png' };
+}
+
+function synchronousImageSize(model: string, imageApiUrl: string, width: number, height: number) {
+  const ratio = width / height;
+  const isTencentSeedream = /seedream-image-v5/i.test(model) || /tencentcloudmaas\.com\/v1\/wand\/si-image\/generation/i.test(imageApiUrl);
+  if (isTencentSeedream) {
+    const isLite = /seedream-image-v5\.0-lite/i.test(model);
+    if (ratio > 1.2) return isLite ? '2560x1440' : '1280x720';
+    if (ratio < 0.83) return isLite ? '1440x2560' : '720x1280';
+    return isLite ? '2048x2048' : '1024x1024';
+  }
+  if (/dall-e-2/i.test(model)) return '1024x1024';
+  if (/dall-e-3/i.test(model)) {
+    if (ratio > 1.2) return '1792x1024';
+    if (ratio < 0.83) return '1024x1792';
+    return '1024x1024';
+  }
+  if (ratio > 1.2) return '1536x1024';
+  if (ratio < 0.83) return '1024x1536';
+  return '1024x1024';
+}
+
+async function generateOpenAiImage(runtime: AiRuntime, prompt: string, width: number, height: number): Promise<GeneratedImage> {
+  const response = await fetch(runtime.image_api_url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${runtime.image_api_key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: runtime.image_model, prompt, n: 1, size: synchronousImageSize(runtime.image_model, runtime.image_api_url, width, height) }),
+    signal: AbortSignal.timeout(10 * 60_000),
+  });
+  const payload = await response.json().catch(() => ({})) as {
+    data?: Array<{ b64_json?: string; url?: string; output_format?: string }>;
+    output?: { data?: Array<{ b64_json?: string; url?: string; output_format?: string }> };
+  };
+  if (!response.ok) {
+    const detail = providerErrorMessage(payload);
+    throw new Error(detail ? `同步图片接口调用失败（${response.status}）：${detail}` : `同步图片接口调用失败（${response.status}）`);
+  }
+  const item = payload.data?.[0] ?? payload.output?.data?.[0];
+  if (item?.b64_json) {
+    const contentType = item.output_format ? `image/${item.output_format.toLowerCase().replace('jpg', 'jpeg')}` : 'image/png';
+    return decodeBase64Image(item.b64_json, contentType);
+  }
+  if (item?.url) return downloadGeneratedImage(item.url);
+  throw new Error('同步图片接口没有返回 data[0].url 或 data[0].b64_json，请检查接口协议与模型文档');
+}
+
+async function generateGeminiImage(runtime: AiRuntime, prompt: string, width: number, height: number): Promise<GeneratedImage> {
+  const ratio = width / height;
+  const aspectRatio = ratio > 1.2 ? '16:9' : ratio < 0.83 ? '9:16' : '1:1';
+  const response = await fetch(runtime.image_api_url, {
+    method: 'POST',
+    headers: { 'x-goog-api-key': runtime.image_api_key, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio } },
+    }),
+    signal: AbortSignal.timeout(10 * 60_000),
+  });
+  const payload = await response.json().catch(() => ({})) as {
+    candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string }; inline_data?: { data?: string; mime_type?: string } }> } }>;
+  };
+  if (!response.ok) {
+    const detail = providerErrorMessage(payload);
+    throw new Error(detail ? `Gemini 图片接口调用失败（${response.status}）：${detail}` : `Gemini 图片接口调用失败（${response.status}）`);
+  }
+  const parts = payload.candidates?.[0]?.content?.parts ?? [];
+  for (const part of parts) {
+    const data = part.inlineData?.data ?? part.inline_data?.data;
+    const contentType = part.inlineData?.mimeType ?? part.inline_data?.mime_type ?? 'image/png';
+    if (data) return decodeBase64Image(data, contentType);
+  }
+  throw new Error('Gemini 图片接口没有返回 inlineData 图片，请检查模型是否支持图片生成');
+}
+
+async function generateSynchronousImage(runtime: AiRuntime, prompt: string, width: number, height: number) {
+  if (runtime.image_protocol === 'OPENAI_IMAGES') return generateOpenAiImage(runtime, prompt, width, height);
+  if (runtime.image_protocol === 'GOOGLE_GEMINI') return generateGeminiImage(runtime, prompt, width, height);
+  throw new Error(`不支持的同步图片接口协议：${runtime.image_protocol}`);
+}
+
+async function saveGeneratedImage(env: Env, tenantId: string, thumbnailId: string, image: GeneratedImage) {
+  if (env.ASSETS) {
+    await env.ASSETS.put(`thumbnails/${tenantId}/${thumbnailId}.png`, image.buffer, { httpMetadata: { contentType: image.contentType, cacheControl: 'private, max-age=3600' } });
+    return `/api/assets/${encodeURIComponent(tenantId)}/${encodeURIComponent(thumbnailId)}.png`;
+  }
+  return `data:${image.contentType};base64,${base64FromBuffer(image.buffer)}`;
 }
 
 type ThumbnailJob = { type: 'thumbnail'; tenantId: string; thumbnailId: string };
@@ -495,7 +650,7 @@ type AiTaskTable = 'ai_titles' | 'ai_articles' | 'ai_thumbnails';
 
 const IMAGE_POLL_INTERVAL_SECONDS = 15;
 const IMAGE_POLL_LEASE_MS = 60_000;
-const IMAGE_SUBMIT_LEASE_MS = 2 * 60_000;
+const IMAGE_SUBMIT_LEASE_MS = 15 * 60_000;
 const IMAGE_TASK_TIMEOUT_MS = 20 * 60_000;
 const IMAGE_MAX_POLLS = Math.ceil(IMAGE_TASK_TIMEOUT_MS / (IMAGE_POLL_INTERVAL_SECONDS * 1000));
 const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : String(error || fallback)).slice(0, 500);
@@ -594,11 +749,22 @@ async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: stri
     const runtime = await loadAiRuntime(env, tenantId, lease.id);
     const domain = [row.parent_name, row.category_name].filter(Boolean).join(' / ');
     const prompt = `Telegram 频道封面图，扁平、现代、少字。${domain ? `领域：${domain}。` : ''}文章标题：${row.article_title}。不要海报大字，不要水印。尺寸 ${runtime.thumbnail_width}x${runtime.thumbnail_height}`;
+    if (runtime.image_protocol !== 'ALIYUN_DASHSCOPE') {
+      const startedAt = now();
+      await env.DB.prepare("UPDATE ai_thumbnails SET prompt = ?, provider_status = 'SYNC_RUNNING', provider_submitted_at = ?, provider_base_url = ?, provider_model = ?, provider_protocol = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
+        .bind(prompt, startedAt, runtime.image_api_url, runtime.image_model, runtime.image_protocol, startedAt, row.id, tenantId).run();
+      const image = await generateSynchronousImage(runtime, prompt, runtime.thumbnail_width, runtime.thumbnail_height);
+      const assetUrl = await saveGeneratedImage(env, tenantId, row.id, image);
+      const completedAt = now();
+      const updated = await finishAiTask(env, 'ai_thumbnails', row.id, tenantId, lease.id, "status = 'COMPLETED', asset_url = ?, provider_status = 'SUCCEEDED', error_message = NULL, finished_at = ?, next_poll_at = NULL", [assetUrl, completedAt]);
+      if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'SUCCESS', row.article_title, '图片生成成功并已保存');
+      return 'done';
+    }
     const task = await submitAliyunImageTask(runtime, prompt, runtime.thumbnail_width, runtime.thumbnail_height);
     const timestamp = now();
     const nextPollAt = futureIso(IMAGE_POLL_INTERVAL_SECONDS * 1000);
-    await env.DB.prepare("UPDATE ai_thumbnails SET prompt = ?, provider_task_id = ?, provider_request_id = ?, provider_status = ?, provider_submitted_at = ?, provider_base_url = ?, provider_model = ?, poll_count = 0, next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
-      .bind(prompt, task.taskId, task.requestId, task.status, timestamp, runtime.image_api_url, runtime.image_model, nextPollAt, timestamp, row.id, tenantId).run();
+    await env.DB.prepare("UPDATE ai_thumbnails SET prompt = ?, provider_task_id = ?, provider_request_id = ?, provider_status = ?, provider_submitted_at = ?, provider_base_url = ?, provider_model = ?, provider_protocol = ?, poll_count = 0, next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
+      .bind(prompt, task.taskId, task.requestId, task.status, timestamp, runtime.image_api_url, runtime.image_model, runtime.image_protocol, nextPollAt, timestamp, row.id, tenantId).run();
     if (!(await dispatchProductionJob(env, { type: 'thumbnail-poll', tenantId, thumbnailId: row.id }, IMAGE_POLL_INTERVAL_SECONDS))) {
       throw new Error('图片状态查询队列不可用');
     }
@@ -616,12 +782,13 @@ async function processThumbnailPollJob(env: Env, tenantId: string, thumbnailId: 
   const claimed = await env.DB.prepare("UPDATE ai_thumbnails SET next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' AND provider_task_id IS NOT NULL AND (next_poll_at IS NULL OR next_poll_at <= ?)")
     .bind(futureIso(IMAGE_POLL_LEASE_MS), timestamp, thumbnailId, tenantId, timestamp).run();
   if (!Number(claimed.meta.changes ?? 0)) return 'done';
-  const row = await env.DB.prepare("SELECT id, category_id, article_title, ai_key_id, provider_task_id, provider_submitted_at, provider_base_url, provider_model, poll_count FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' LIMIT 1")
-    .bind(thumbnailId, tenantId).first<{ id: string; category_id: string; article_title: string; ai_key_id: string | null; provider_task_id: string; provider_submitted_at: string | null; provider_base_url: string | null; provider_model: string | null; poll_count: number }>();
+  const row = await env.DB.prepare("SELECT id, category_id, article_title, ai_key_id, provider_task_id, provider_submitted_at, provider_base_url, provider_model, provider_protocol, poll_count FROM ai_thumbnails WHERE id = ? AND tenant_id = ? AND status = 'RUNNING' LIMIT 1")
+    .bind(thumbnailId, tenantId).first<{ id: string; category_id: string; article_title: string; ai_key_id: string | null; provider_task_id: string; provider_submitted_at: string | null; provider_base_url: string | null; provider_model: string | null; provider_protocol: string | null; poll_count: number }>();
   if (!row?.provider_task_id || !row.ai_key_id) return 'done';
   try {
     const currentRuntime = await loadAiRuntime(env, tenantId, row.ai_key_id);
-    const runtime = { ...currentRuntime, image_api_url: row.provider_base_url || currentRuntime.image_api_url, image_model: row.provider_model || currentRuntime.image_model };
+    const runtime = { ...currentRuntime, image_api_url: row.provider_base_url || currentRuntime.image_api_url, image_model: row.provider_model || currentRuntime.image_model, image_protocol: (row.provider_protocol || 'ALIYUN_DASHSCOPE') as ImageProtocol };
+    if (runtime.image_protocol !== 'ALIYUN_DASHSCOPE') throw new Error('该图片任务不是阿里云异步协议，无法执行轮询');
     const submittedAt = Date.parse(row.provider_submitted_at ?? '');
     if ((Number.isFinite(submittedAt) && Date.now() - submittedAt > IMAGE_TASK_TIMEOUT_MS) || row.poll_count >= IMAGE_MAX_POLLS) {
       throw new Error('阿里云图片任务超过 20 分钟仍未完成');
@@ -640,13 +807,7 @@ async function processThumbnailPollJob(env: Env, tenantId: string, thumbnailId: 
     if (result.status !== 'SUCCEEDED') throw new Error(result.error || `阿里云图片任务状态：${result.status}`);
     if (!result.imageUrl) throw new Error('阿里云图片任务成功但没有返回图片地址');
     const image = await downloadGeneratedImage(result.imageUrl);
-    let assetUrl: string;
-    if (env.ASSETS) {
-      await env.ASSETS.put(`thumbnails/${tenantId}/${row.id}.png`, image, { httpMetadata: { contentType: 'image/png', cacheControl: 'private, max-age=3600' } });
-      assetUrl = `/api/assets/${encodeURIComponent(tenantId)}/${encodeURIComponent(row.id)}.png`;
-    } else {
-      assetUrl = `data:image/png;base64,${base64FromBuffer(image)}`;
-    }
+    const assetUrl = await saveGeneratedImage(env, tenantId, row.id, image);
     const completedAt = now();
     const updated = await finishAiTask(env, 'ai_thumbnails', row.id, tenantId, row.ai_key_id, "status = 'COMPLETED', asset_url = ?, provider_status = 'SUCCEEDED', provider_request_id = COALESCE(?, provider_request_id), poll_count = poll_count + 1, error_message = NULL, finished_at = ?, next_poll_at = NULL", [assetUrl, requestId, completedAt]);
     if (updated) await writeGenerationLog(env.DB, tenantId, row.category_id, 'THUMBNAIL', 'SUCCESS', row.article_title, '阿里云图片任务完成并已保存');
@@ -686,7 +847,7 @@ async function processTitleJob(env: Env, tenantId: string, categoryId: string, t
     const override = row.instruction?.trim() || undefined;
     const generated = await generateTitleList(runtime, ctx, row.topic, 1, override);
     const title = generated?.[0];
-    if (!title) throw new Error('阿里云文本模型没有返回有效标题');
+    if (!title) throw new Error('文本模型没有返回有效标题');
     const completedAt = now();
     const updated = await finishAiTask(env, 'ai_titles', row.id, tenantId, lease.id, "title = ?, status = 'COMPLETED', error_message = NULL, finished_at = ?", [title, completedAt]);
     if (updated) {
@@ -837,7 +998,7 @@ async function retryFailedAiTasks(env: Env, executionCtx: { waitUntil(promise: P
     } else {
       candidates.push({
         task,
-        update: env.DB.prepare("UPDATE ai_thumbnails SET asset_url = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
+        update: env.DB.prepare("UPDATE ai_thumbnails SET asset_url = '', status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, provider_protocol = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'")
           .bind(timestamp, task.id, tenantId),
         job: { type: 'thumbnail', tenantId, thumbnailId: task.id },
       });
@@ -957,9 +1118,9 @@ async function recoverPendingThumbnailPolls(env: Env) {
 
 async function redispatchQueuedAiJobs(env: Env) {
   const [titles, articles, thumbnails] = await Promise.all([
-    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '' AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '' AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '' AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
   ]);
   const jobs: ProductionJob[] = [
     ...(titles.results ?? []).map((row): TitleJob => ({ type: 'title', tenantId: row.tenant_id, categoryId: row.category_id, titleId: row.id })),
@@ -1609,9 +1770,9 @@ function registerApi(prefix: string) {
   app.get(`${prefix}/ai-settings`, async (c) => {
     const tenantId = c.get('tenantId');
     const [settings, keys, counts] = await Promise.all([
-      c.env.DB.prepare('SELECT provider, text_model, image_model, thumbnail_width, thumbnail_height, updated_at FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
+      c.env.DB.prepare('SELECT thumbnail_width, thumbnail_height, updated_at FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
         .bind(tenantId).first<Record<string, unknown>>(),
-      c.env.DB.prepare("SELECT id, text_api_url, text_key_hint, image_api_url, image_key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' ORDER BY created_at ASC")
+      c.env.DB.prepare("SELECT id, text_protocol, text_model, text_api_url, text_key_hint, image_protocol, image_model, image_api_url, image_key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' ORDER BY created_at ASC")
         .bind(tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare(`SELECT
         (SELECT COUNT(*) FROM ai_titles WHERE tenant_id = ? AND status = 'QUEUED') +
@@ -1624,8 +1785,12 @@ function registerApi(prefix: string) {
     ]);
     const mappedKeys = (keys.results ?? []).map((row) => ({
       id: String(row.id),
+      textProtocol: String(row.text_protocol),
+      textModel: String(row.text_model),
       textApiUrl: String(row.text_api_url),
       textKeyHint: String(row.text_key_hint),
+      imageProtocol: String(row.image_protocol),
+      imageModel: String(row.image_model),
       imageApiUrl: String(row.image_api_url),
       imageKeyHint: String(row.image_key_hint),
       maxConcurrency: Number(row.max_concurrency),
@@ -1637,9 +1802,6 @@ function registerApi(prefix: string) {
     }));
     const activeKeys = mappedKeys.filter((key) => key.status === 'ACTIVE');
     return c.json({ data: {
-      provider: settings ? String(settings.provider) : 'ALIYUN',
-      textModel: settings ? String(settings.text_model) : '',
-      imageModel: settings ? String(settings.image_model) : '',
       thumbnailWidth: settings ? Number(settings.thumbnail_width) : 1200,
       thumbnailHeight: settings ? Number(settings.thumbnail_height) : 675,
       hasApiKey: activeKeys.length > 0,
@@ -1657,19 +1819,19 @@ function registerApi(prefix: string) {
 
   app.put(`${prefix}/ai-settings`, async (c) => {
     if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权修改当前租户的 AI 配置' }, 403);
-    const parsed = z.object({ textModel: z.string().trim().min(1).max(100), imageModel: z.string().trim().min(1).max(100), thumbnailWidth: z.number().int().min(256).max(4096), thumbnailHeight: z.number().int().min(256).max(4096) }).safeParse(await c.req.json().catch(() => null));
+    const parsed = z.object({ thumbnailWidth: z.number().int().min(256).max(4096), thumbnailHeight: z.number().int().min(256).max(4096) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: 'AI 配置格式不正确' }, 400);
     const timestamp = now();
     await c.env.DB.prepare(`INSERT INTO tenant_ai_settings (tenant_id, provider, base_url, text_model, image_model, thumbnail_width, thumbnail_height, created_at, updated_at)
       VALUES (?, 'ALIYUN', ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(tenant_id) DO UPDATE SET text_model = excluded.text_model, image_model = excluded.image_model, thumbnail_width = excluded.thumbnail_width, thumbnail_height = excluded.thumbnail_height, updated_at = excluded.updated_at`)
-      .bind(c.get('tenantId'), '', parsed.data.textModel, parsed.data.imageModel, parsed.data.thumbnailWidth, parsed.data.thumbnailHeight, timestamp, timestamp).run();
+      ON CONFLICT(tenant_id) DO UPDATE SET thumbnail_width = excluded.thumbnail_width, thumbnail_height = excluded.thumbnail_height, updated_at = excluded.updated_at`)
+      .bind(c.get('tenantId'), '', '', '', parsed.data.thumbnailWidth, parsed.data.thumbnailHeight, timestamp, timestamp).run();
     return c.json({ data: { saved: true } });
   });
 
   app.post(`${prefix}/ai-keys`, async (c) => {
     if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
-    const parsed = z.object({ textApiUrl: z.string().url().startsWith('https://').max(500), textApiKey: z.string().trim().min(10).max(500), imageApiUrl: z.string().url().startsWith('https://').max(500), imageApiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }).safeParse(await c.req.json().catch(() => null));
+    const parsed = z.object({ textProtocol: z.enum(['OPENAI_CHAT', 'ANTHROPIC_MESSAGES', 'GOOGLE_GEMINI']), textModel: z.string().trim().min(1).max(150), textApiUrl: z.string().url().startsWith('https://').max(500), textApiKey: z.string().trim().min(10).max(500), imageProtocol: z.enum(['OPENAI_IMAGES', 'GOOGLE_GEMINI', 'ALIYUN_DASHSCOPE']), imageModel: z.string().trim().min(1).max(150), imageApiUrl: z.string().url().startsWith('https://').max(500), imageApiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '文本和图片的完整接口地址、API Key 或并发数格式不正确' }, 400);
     const tenantId = c.get('tenantId');
     const count = await c.env.DB.prepare("SELECT COUNT(*) AS total FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED'").bind(tenantId).first<{ total: number }>();
@@ -1678,20 +1840,20 @@ function registerApi(prefix: string) {
     if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
     const id = newId('aikey'); const timestamp = now();
     const textKeyHint = maskApiKey(parsed.data.textApiKey); const imageKeyHint = maskApiKey(parsed.data.imageApiKey);
-    await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, base_url, text_base_url, image_base_url, api_key, key_hint, text_api_url, text_api_key, text_key_hint, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)")
-      .bind(id, tenantId, parsed.data.textApiUrl, parsed.data.textApiUrl, parsed.data.imageApiUrl, parsed.data.textApiKey, textKeyHint, parsed.data.textApiUrl, parsed.data.textApiKey, textKeyHint, parsed.data.imageApiUrl, parsed.data.imageApiKey, imageKeyHint, parsed.data.maxConcurrency, parsed.data.status, timestamp, timestamp).run();
-    return c.json({ data: { id, textApiUrl: parsed.data.textApiUrl, textKeyHint, imageApiUrl: parsed.data.imageApiUrl, imageKeyHint, maxConcurrency: parsed.data.maxConcurrency, runningCount: 0, availableConcurrency: parsed.data.maxConcurrency, status: parsed.data.status, createdAt: timestamp, updatedAt: timestamp } }, 201);
+    await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, base_url, text_base_url, image_base_url, api_key, key_hint, text_protocol, text_model, text_api_url, text_api_key, text_key_hint, image_protocol, image_model, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)")
+      .bind(id, tenantId, parsed.data.textApiUrl, parsed.data.textApiUrl, parsed.data.imageApiUrl, parsed.data.textApiKey, textKeyHint, parsed.data.textProtocol, parsed.data.textModel, parsed.data.textApiUrl, parsed.data.textApiKey, textKeyHint, parsed.data.imageProtocol, parsed.data.imageModel, parsed.data.imageApiUrl, parsed.data.imageApiKey, imageKeyHint, parsed.data.maxConcurrency, parsed.data.status, timestamp, timestamp).run();
+    return c.json({ data: { id, textProtocol: parsed.data.textProtocol, textModel: parsed.data.textModel, textApiUrl: parsed.data.textApiUrl, textKeyHint, imageProtocol: parsed.data.imageProtocol, imageModel: parsed.data.imageModel, imageApiUrl: parsed.data.imageApiUrl, imageKeyHint, maxConcurrency: parsed.data.maxConcurrency, runningCount: 0, availableConcurrency: parsed.data.maxConcurrency, status: parsed.data.status, createdAt: timestamp, updatedAt: timestamp } }, 201);
   });
 
   app.patch(`${prefix}/ai-keys/:keyId`, async (c) => {
     if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
-    const parsed = z.object({ textApiUrl: z.string().url().startsWith('https://').max(500).optional(), textApiKey: z.string().trim().min(10).max(500).optional(), imageApiUrl: z.string().url().startsWith('https://').max(500).optional(), imageApiKey: z.string().trim().min(10).max(500).optional(), maxConcurrency: z.number().int().min(1).max(100).optional(), status: z.enum(['ACTIVE', 'INACTIVE']).optional() }).refine((input) => Object.keys(input).length > 0).safeParse(await c.req.json().catch(() => null));
+    const parsed = z.object({ textProtocol: z.enum(['OPENAI_CHAT', 'ANTHROPIC_MESSAGES', 'GOOGLE_GEMINI']).optional(), textModel: z.string().trim().min(1).max(150).optional(), textApiUrl: z.string().url().startsWith('https://').max(500).optional(), textApiKey: z.string().trim().min(10).max(500).optional(), imageProtocol: z.enum(['OPENAI_IMAGES', 'GOOGLE_GEMINI', 'ALIYUN_DASHSCOPE']).optional(), imageModel: z.string().trim().min(1).max(150).optional(), imageApiUrl: z.string().url().startsWith('https://').max(500).optional(), imageApiKey: z.string().trim().min(10).max(500).optional(), maxConcurrency: z.number().int().min(1).max(100).optional(), status: z.enum(['ACTIVE', 'INACTIVE']).optional() }).refine((input) => Object.keys(input).length > 0).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: 'API Key 更新内容不正确' }, 400);
     const tenantId = c.get('tenantId'); const keyId = c.req.param('keyId');
-    const current = await c.env.DB.prepare("SELECT id, text_api_url, text_api_key, text_key_hint, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
+    const current = await c.env.DB.prepare("SELECT id, text_protocol, text_model, text_api_url, text_api_key, text_key_hint, image_protocol, image_model, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
       .bind(keyId, tenantId).first<Record<string, unknown>>();
     if (!current) return c.json({ error: 'not_found', message: 'API Key 不存在' }, 404);
-    if ((parsed.data.textApiKey || parsed.data.imageApiKey || parsed.data.textApiUrl || parsed.data.imageApiUrl) && Number(current.running_count) > 0) return c.json({ error: 'key_in_use', message: '该配置仍有运行中的任务，暂时不能更换密钥或接口地址' }, 409);
+    if ((parsed.data.textApiKey || parsed.data.imageApiKey || parsed.data.textApiUrl || parsed.data.imageApiUrl || parsed.data.textModel || parsed.data.imageModel || parsed.data.textProtocol || parsed.data.imageProtocol) && Number(current.running_count) > 0) return c.json({ error: 'key_in_use', message: '该配置仍有运行中的任务，暂时不能更换协议、模型、密钥或接口地址' }, 409);
     if (parsed.data.maxConcurrency !== undefined && parsed.data.maxConcurrency < Number(current.running_count)) {
       return c.json({ error: 'concurrency_in_use', message: `并发上限不能低于当前运行数 ${Number(current.running_count)}` }, 409);
     }
@@ -1700,17 +1862,21 @@ function registerApi(prefix: string) {
         .bind(tenantId, keyId, parsed.data.textApiKey ?? '', parsed.data.imageApiKey ?? '').first();
       if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
     }
+    const textProtocol = parsed.data.textProtocol ?? (String(current.text_protocol) as TextProtocol);
+    const textModel = parsed.data.textModel ?? String(current.text_model);
     const textApiUrl = parsed.data.textApiUrl ?? String(current.text_api_url);
     const textApiKey = parsed.data.textApiKey ?? String(current.text_api_key);
+    const imageProtocol = parsed.data.imageProtocol ?? (String(current.image_protocol) as ImageProtocol);
+    const imageModel = parsed.data.imageModel ?? String(current.image_model);
     const imageApiUrl = parsed.data.imageApiUrl ?? String(current.image_api_url);
     const imageApiKey = parsed.data.imageApiKey ?? String(current.image_api_key);
     const textKeyHint = maskApiKey(textApiKey); const imageKeyHint = maskApiKey(imageApiKey);
     const timestamp = now();
-    await c.env.DB.prepare('UPDATE ai_api_keys SET base_url = ?, text_base_url = ?, image_base_url = ?, api_key = ?, key_hint = ?, text_api_url = ?, text_api_key = ?, text_key_hint = ?, image_api_url = ?, image_api_key = ?, image_key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-      .bind(textApiUrl, textApiUrl, imageApiUrl, textApiKey, textKeyHint, textApiUrl, textApiKey, textKeyHint, imageApiUrl, imageApiKey, imageKeyHint, parsed.data.maxConcurrency ?? Number(current.max_concurrency), parsed.data.status ?? String(current.status), timestamp, keyId, tenantId).run();
+    await c.env.DB.prepare('UPDATE ai_api_keys SET base_url = ?, text_base_url = ?, image_base_url = ?, api_key = ?, key_hint = ?, text_protocol = ?, text_model = ?, text_api_url = ?, text_api_key = ?, text_key_hint = ?, image_protocol = ?, image_model = ?, image_api_url = ?, image_api_key = ?, image_key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+      .bind(textApiUrl, textApiUrl, imageApiUrl, textApiKey, textKeyHint, textProtocol, textModel, textApiUrl, textApiKey, textKeyHint, imageProtocol, imageModel, imageApiUrl, imageApiKey, imageKeyHint, parsed.data.maxConcurrency ?? Number(current.max_concurrency), parsed.data.status ?? String(current.status), timestamp, keyId, tenantId).run();
     const maxConcurrency = parsed.data.maxConcurrency ?? Number(current.max_concurrency);
     const runningCount = Number(current.running_count);
-    return c.json({ data: { id: keyId, textApiUrl, textKeyHint, imageApiUrl, imageKeyHint, maxConcurrency, runningCount, availableConcurrency: Math.max(maxConcurrency - runningCount, 0), status: parsed.data.status ?? String(current.status), createdAt: String(current.created_at), updatedAt: timestamp } });
+    return c.json({ data: { id: keyId, textProtocol, textModel, textApiUrl, textKeyHint, imageProtocol, imageModel, imageApiUrl, imageKeyHint, maxConcurrency, runningCount, availableConcurrency: Math.max(maxConcurrency - runningCount, 0), status: parsed.data.status ?? String(current.status), createdAt: String(current.created_at), updatedAt: timestamp } });
   });
 
   app.delete(`${prefix}/ai-keys/:keyId`, async (c) => {
@@ -1724,7 +1890,7 @@ function registerApi(prefix: string) {
       (SELECT COUNT(*) FROM ai_thumbnails WHERE tenant_id = ? AND ai_key_id = ? AND status = 'RUNNING') AS total`)
       .bind(tenantId, keyId, tenantId, keyId, tenantId, keyId).first<{ total: number }>();
     if (Number(key.running_count) > 0 || Number(activeTasks?.total ?? 0) > 0) return c.json({ error: 'key_in_use', message: '该 API Key 仍有运行中的任务，暂时不能删除' }, 409);
-    await c.env.DB.prepare("UPDATE ai_api_keys SET base_url = '', text_base_url = '', image_base_url = '', api_key = '', text_api_url = '', text_api_key = '', text_key_hint = '', image_api_url = '', image_api_key = '', image_key_hint = '', running_count = 0, status = 'DELETED', updated_at = ? WHERE id = ? AND tenant_id = ?")
+    await c.env.DB.prepare("UPDATE ai_api_keys SET base_url = '', text_base_url = '', image_base_url = '', api_key = '', text_api_url = '', text_api_key = '', text_key_hint = '', text_model = '', image_api_url = '', image_api_key = '', image_key_hint = '', image_model = '', running_count = 0, status = 'DELETED', updated_at = ? WHERE id = ? AND tenant_id = ?")
       .bind(now(), keyId, tenantId).run();
     return c.json({ data: { id: keyId, deleted: true } });
   });
@@ -1973,7 +2139,7 @@ function registerApi(prefix: string) {
       SELECT task.id, task.category_id, category.name AS category_name, 'TITLE' AS stage,
         task.status,
         CASE WHEN task.status IN ('QUEUED', 'RUNNING') OR task.title LIKE '排队中 · %' THEN task.topic ELSE task.title END AS item_name,
-        task.error_message, task.ai_key_id, key.key_hint AS ai_key_hint, task.attempt_count,
+        task.error_message, task.ai_key_id, key.text_key_hint AS ai_key_hint, task.attempt_count,
         task.created_at, task.started_at, task.finished_at, task.updated_at
       FROM ai_titles task
       INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
@@ -1983,7 +2149,7 @@ function registerApi(prefix: string) {
       UNION ALL
       SELECT task.id, task.category_id, category.name AS category_name, 'ARTICLE' AS stage,
         task.status, task.title AS item_name,
-        task.error_message, task.ai_key_id, key.key_hint AS ai_key_hint, task.attempt_count,
+        task.error_message, task.ai_key_id, key.text_key_hint AS ai_key_hint, task.attempt_count,
         task.created_at, task.started_at, task.finished_at, task.updated_at
       FROM ai_articles task
       INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
@@ -1993,7 +2159,7 @@ function registerApi(prefix: string) {
       UNION ALL
       SELECT task.id, task.category_id, category.name AS category_name, 'THUMBNAIL' AS stage,
         task.status, task.article_title AS item_name,
-        task.error_message, task.ai_key_id, key.key_hint AS ai_key_hint, task.attempt_count,
+        task.error_message, task.ai_key_id, key.image_key_hint AS ai_key_hint, task.attempt_count,
         task.created_at, task.started_at, task.finished_at, task.updated_at
       FROM ai_thumbnails task
       INNER JOIN categories category ON category.id = task.category_id AND category.tenant_id = task.tenant_id
@@ -2471,7 +2637,7 @@ function registerApi(prefix: string) {
       const articleTitle = String(articleRow.title);
       const prompt = `为文章《${articleTitle}》生成 Telegram 频道封面缩略图`;
       if (current?.status === 'FAILED') {
-        statements.push(c.env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', ai_key_id = NULL, prompt = ?, asset_url = '', error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(prompt, timestamp, current.id, tenantId));
+        statements.push(c.env.DB.prepare("UPDATE ai_thumbnails SET status = 'QUEUED', ai_key_id = NULL, prompt = ?, asset_url = '', error_message = NULL, started_at = NULL, finished_at = NULL, provider_task_id = NULL, provider_request_id = NULL, provider_status = NULL, provider_submitted_at = NULL, provider_base_url = NULL, provider_model = NULL, provider_protocol = NULL, poll_count = 0, next_poll_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(prompt, timestamp, current.id, tenantId));
         thumbnails.push({ id: current.id, category_id: categoryId, article_id: articleId, article_title: articleTitle, prompt, asset_url: '', status: 'QUEUED', created_at: timestamp });
         jobs.push({ type: 'thumbnail', tenantId, thumbnailId: current.id });
         continue;

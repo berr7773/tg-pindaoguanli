@@ -36,7 +36,9 @@ export async function claimJob(workerId: string, leaseSeconds: number): Promise<
            WHERE candidate_key.tenant_id = payload->>'tenantId'
              AND candidate_key.status = 'ACTIVE'
              AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> ''
+             AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> ''
              AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> ''
+             AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> ''
              AND candidate_key.running_count < candidate_key.max_concurrency
          )
        )

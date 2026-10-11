@@ -110,9 +110,6 @@ export interface UiTheme {
 }
 
 export interface AiSettings {
-  provider: 'ALIYUN';
-  textModel: string;
-  imageModel: string;
   thumbnailWidth: number;
   thumbnailHeight: number;
   hasApiKey: boolean;
@@ -127,10 +124,17 @@ export interface AiSettings {
   };
 }
 
+export type AiTextProtocol = 'OPENAI_CHAT' | 'ANTHROPIC_MESSAGES' | 'GOOGLE_GEMINI';
+export type AiImageProtocol = 'OPENAI_IMAGES' | 'GOOGLE_GEMINI' | 'ALIYUN_DASHSCOPE';
+
 export interface AiApiKey {
   id: string;
+  textProtocol: AiTextProtocol;
+  textModel: string;
   textApiUrl: string;
   textKeyHint: string;
+  imageProtocol: AiImageProtocol;
+  imageModel: string;
   imageApiUrl: string;
   imageKeyHint: string;
   maxConcurrency: number;

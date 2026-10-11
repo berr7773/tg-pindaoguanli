@@ -49,7 +49,7 @@ import { CategoryOverview, PrimaryCategoryWorkspace, SecondaryCategoryWorkspace 
 import SystemSettingsPanel from './components/SystemSettingsPanel';
 import { resourceList, resourceMeta, resourceSummary, resourceTitle, statusTag } from './components/categoryDisplay';
 import { TelegramButtonGrid, TemplateSendPreview } from './components/TelegramButtonGrid';
-import type { AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, ButtonTemplate, Category, Channel, ComposedPost, ContentFormat, CurrentUser, ResourceStatus, ResourceType, Bot, UiTheme, UserAccount } from './types';
+import type { AiImageProtocol, AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, AiTextProtocol, ButtonTemplate, Category, Channel, ComposedPost, ContentFormat, CurrentUser, ResourceStatus, ResourceType, Bot, UiTheme, UserAccount } from './types';
 import { contentFormats, primaryPromptPlaceholder, secondaryPromptPlaceholder } from './contentPrompt';
 import { defaultUiTheme, sidebarCssVars } from './uiTheme';
 
@@ -350,7 +350,7 @@ export default function App() {
     finally { setAppearanceSaving(false); }
   }
 
-  async function submitAiSettings(values: { textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number }) {
+  async function submitAiSettings(values: { thumbnailWidth: number; thumbnailHeight: number }) {
     setAiSettingsLoading(true);
     try {
       await saveAiSettings(values);
@@ -361,24 +361,24 @@ export default function App() {
     finally { setAiSettingsLoading(false); }
   }
 
-  async function addAiKey(values: { textApiUrl: string; textApiKey: string; imageApiUrl: string; imageApiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function addAiKey(values: { textProtocol: AiTextProtocol; textModel: string; textApiUrl: string; textApiKey: string; imageProtocol: AiImageProtocol; imageModel: string; imageApiUrl: string; imageApiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await createAiApiKey(values);
       setAiSettings(await getAiSettings());
-      message.success('API Key 已添加');
+      message.success('AI 接口已添加');
     } catch (error) {
-      message.error(error instanceof Error ? error.message : 'API Key 添加失败');
+      message.error(error instanceof Error ? error.message : 'AI 接口添加失败');
       throw error;
     }
   }
 
-  async function editAiKey(keyId: string, values: { textApiUrl?: string; textApiKey?: string; imageApiUrl?: string; imageApiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function editAiKey(keyId: string, values: { textProtocol?: AiTextProtocol; textModel?: string; textApiUrl?: string; textApiKey?: string; imageProtocol?: AiImageProtocol; imageModel?: string; imageApiUrl?: string; imageApiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await updateAiApiKey(keyId, values);
       setAiSettings(await getAiSettings());
-      message.success('API Key 已更新');
+      message.success('AI 接口已更新');
     } catch (error) {
-      message.error(error instanceof Error ? error.message : 'API Key 更新失败');
+      message.error(error instanceof Error ? error.message : 'AI 接口更新失败');
       throw error;
     }
   }
@@ -387,9 +387,9 @@ export default function App() {
     try {
       await deleteAiApiKey(keyId);
       setAiSettings(await getAiSettings());
-      message.success('API Key 已删除');
+      message.success('AI 接口已删除');
     } catch (error) {
-      message.error(error instanceof Error ? error.message : 'API Key 删除失败');
+      message.error(error instanceof Error ? error.message : 'AI 接口删除失败');
       throw error;
     }
   }

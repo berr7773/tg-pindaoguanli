@@ -11,7 +11,7 @@
 | `scheduler` | 独立定时发布调度器 |
 | Cloudflare R2 | 项目专用 AI 图片存储，服务器通过 S3 兼容接口访问 |
 
-AI 任务不会自动重试。执行失败时任务进入 `FAILED`，仍由后台手动重试。数据库队列的租约只用于进程崩溃后的任务状态核对，不会把已失败的生成任务重新执行。
+AI 任务不会自动重试。执行失败时任务进入 `FAILED`，仍由后台手动重试。数据库队列的租约只用于进程崩溃后的任务状态核对，不会把已失败的生成任务重新执行。文本接口支持 OpenAI Chat 兼容、Anthropic Messages 和 Google Gemini；图片接口支持返回 `data[].url` 或 `data[].b64_json` 的同步接口（包括 OpenAI Images、腾讯 TokenHub Seedream）、Google Gemini 和阿里云 DashScope 异步协议。
 
 ## 1. 服务器准备
 
