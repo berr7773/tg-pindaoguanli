@@ -173,6 +173,8 @@ CREATE TABLE IF NOT EXISTS ai_api_keys (
   id TEXT PRIMARY KEY,
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   base_url TEXT NOT NULL DEFAULT '',
+  text_base_url TEXT NOT NULL DEFAULT '',
+  image_base_url TEXT NOT NULL DEFAULT '',
   api_key TEXT NOT NULL,
   key_hint TEXT NOT NULL,
   max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK (max_concurrency > 0),

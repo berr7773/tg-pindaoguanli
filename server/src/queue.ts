@@ -34,7 +34,8 @@ export async function claimJob(workerId: string, leaseSeconds: number): Promise<
          OR EXISTS (
            SELECT 1 FROM ai_api_keys candidate_key
            WHERE candidate_key.tenant_id = payload->>'tenantId'
-             AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.base_url <> ''
+             AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> ''
+             AND candidate_key.text_base_url <> '' AND candidate_key.image_base_url <> ''
              AND candidate_key.running_count < candidate_key.max_concurrency
          )
        )

@@ -9,7 +9,7 @@ const hexPattern = /^#[0-9a-fA-F]{6}$/;
 
 type AppearanceValues = UiTheme;
 type AiValues = { textModel: string; imageModel: string; thumbnailWidth: number; thumbnailHeight: number };
-type AiKeyValues = { baseUrl: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' };
+type AiKeyValues = { textBaseUrl: string; imageBaseUrl: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' };
 
 type Props = {
   canEditAppearance: boolean;
@@ -21,8 +21,8 @@ type Props = {
   onThemeChange: (theme: UiTheme) => void;
   onSaveAppearance: (theme: UiTheme) => void;
   onSaveAi: (values: AiValues) => void;
-  onCreateAiKey: (values: { baseUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
-  onUpdateAiKey: (keyId: string, values: { baseUrl?: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
+  onCreateAiKey: (values: { textBaseUrl: string; imageBaseUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
+  onUpdateAiKey: (keyId: string, values: { textBaseUrl?: string; imageBaseUrl?: string; apiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
   onDeleteAiKey: (keyId: string) => Promise<void>;
 };
 
@@ -99,7 +99,7 @@ export default function SystemSettingsPanel({
   function openKeyEditor(key?: AiApiKey) {
     setEditingKey(key ?? null);
     keyForm.resetFields();
-    keyForm.setFieldsValue({ baseUrl: key?.baseUrl ?? '', apiKey: undefined, maxConcurrency: key?.maxConcurrency ?? 1, status: key?.status ?? 'ACTIVE' });
+    keyForm.setFieldsValue({ textBaseUrl: key?.textBaseUrl ?? '', imageBaseUrl: key?.imageBaseUrl ?? '', apiKey: undefined, maxConcurrency: key?.maxConcurrency ?? 1, status: key?.status ?? 'ACTIVE' });
     setKeyModalOpen(true);
   }
 
@@ -109,7 +109,7 @@ export default function SystemSettingsPanel({
     setKeySaving(true);
     try {
       if (editingKey) await onUpdateAiKey(editingKey.id, values);
-      else await onCreateAiKey({ baseUrl: values.baseUrl, apiKey: values.apiKey!, maxConcurrency: values.maxConcurrency, status: values.status });
+      else await onCreateAiKey({ textBaseUrl: values.textBaseUrl, imageBaseUrl: values.imageBaseUrl, apiKey: values.apiKey!, maxConcurrency: values.maxConcurrency, status: values.status });
       setKeyModalOpen(false);
     } finally {
       setKeySaving(false);
@@ -225,7 +225,7 @@ export default function SystemSettingsPanel({
         <div className="table-heading">
           <div>
             <Title level={5}>API Key 管理</Title>
-            <Text type="secondary">任务优先使用负载最低的 Key；密钥仅在服务端保存，页面只显示脱敏值。</Text>
+            <Text type="secondary">每条 Key 分别配置文本与图片接口地址，两类任务共享该 Key 的并发额度；密钥仅在服务端保存。</Text>
           </div>
           {canEditAi && <Button type="primary" icon={<PlusOutlined />} onClick={() => openKeyEditor()}>新增 Key</Button>}
         </div>
@@ -243,7 +243,8 @@ export default function SystemSettingsPanel({
           dataSource={aiSettings?.keys ?? []}
           locale={{ emptyText: '还没有 API Key' }}
           columns={[
-            { title: '接口地址', dataIndex: 'baseUrl', key: 'baseUrl', width: 300, ellipsis: true },
+            { title: '文本接口地址', dataIndex: 'textBaseUrl', key: 'textBaseUrl', width: 280, ellipsis: true },
+            { title: '图片接口地址', dataIndex: 'imageBaseUrl', key: 'imageBaseUrl', width: 280, ellipsis: true },
             { title: 'API Key', dataIndex: 'keyHint', key: 'keyHint' },
             { title: '并发上限', dataIndex: 'maxConcurrency', key: 'maxConcurrency', width: 110 },
             { title: '运行中', dataIndex: 'runningCount', key: 'runningCount', width: 90 },
@@ -252,11 +253,15 @@ export default function SystemSettingsPanel({
             { title: '接收任务', key: 'toggle', width: 100, render: (_, key) => <Switch size="small" checked={key.status === 'ACTIVE'} disabled={!canEditAi} onChange={(checked) => void onUpdateAiKey(key.id, { maxConcurrency: key.maxConcurrency, status: checked ? 'ACTIVE' : 'INACTIVE' }).catch(() => undefined)} /> },
             { title: '操作', key: 'actions', width: 120, render: (_, key) => <Space size={0}><Button type="text" icon={<EditOutlined />} disabled={!canEditAi} onClick={() => openKeyEditor(key)} /><Popconfirm title="删除这个 API Key？" description={key.runningCount > 0 ? '该 Key 仍有运行任务，暂时不能删除。' : '删除后不可恢复，历史任务仍保留脱敏记录。'} okText="删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={key.runningCount > 0} onConfirm={() => onDeleteAiKey(key.id).catch(() => undefined)}><Button type="text" danger icon={<DeleteOutlined />} disabled={!canEditAi || key.runningCount > 0} /></Popconfirm></Space> },
           ]}
+          scroll={{ x: 1250 }}
         />
       </Card>
       <Modal title={editingKey ? '编辑 API Key' : '新增 API Key'} open={keyModalOpen} okText="保存" cancelText="取消" confirmLoading={keySaving} onOk={() => void submitKey()} onCancel={() => setKeyModalOpen(false)} destroyOnHidden forceRender>
         <Form form={keyForm} layout="vertical" initialValues={{ maxConcurrency: 1, status: 'ACTIVE' }}>
-          <Form.Item name="baseUrl" label="OpenAI 兼容地址" rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }, { pattern: /^https:\/\//, message: '接口地址必须使用 HTTPS' }]}>
+          <Form.Item name="textBaseUrl" label="文本接口地址（OpenAI 兼容）" rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }, { pattern: /^https:\/\//, message: '接口地址必须使用 HTTPS' }]}>
+            <Input placeholder="https://example.com/compatible-mode/v1" />
+          </Form.Item>
+          <Form.Item name="imageBaseUrl" label="图片接口地址" extra="可与文本地址相同；系统会自动转换为图片异步任务接口。" rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }, { pattern: /^https:\/\//, message: '接口地址必须使用 HTTPS' }]}>
             <Input placeholder="https://example.com/compatible-mode/v1" />
           </Form.Item>
           <Form.Item name="apiKey" label="API Key" extra={editingKey ? `当前：${editingKey.keyHint}；留空表示不更换` : undefined} rules={editingKey ? [] : [{ required: true, message: '请输入 API Key' }]}>

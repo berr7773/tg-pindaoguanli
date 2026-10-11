@@ -4,6 +4,7 @@ import { pool } from './db.js';
 const migrations = [
   { id: '0001_server_schema', file: '0001_schema.sql' },
   { id: '0002_ad_interval_hours', file: '0002_ad_interval_hours.sql' },
+  { id: '0003_split_ai_base_urls', file: '0003_split_ai_base_urls.sql' },
 ];
 const client = await pool.connect();
 

@@ -166,7 +166,7 @@ function now() { return new Date().toISOString(); }
 function newId(prefix: string) { return `${prefix}_${crypto.randomUUID().replaceAll('-', '')}`; }
 type AiCommonSettings = { text_model: string; image_model: string; thumbnail_width: number; thumbnail_height: number };
 type AiKeyLease = { id: string; api_key: string; max_concurrency: number; running_count: number };
-type AiRuntime = AiCommonSettings & { base_url: string; key_id: string; api_key: string };
+type AiRuntime = AiCommonSettings & { text_base_url: string; image_base_url: string; key_id: string; api_key: string };
 
 async function getTenantAiSettings(env: Env, tenantId: string) {
   const settings = await env.DB.prepare('SELECT text_model, image_model, thumbnail_width, thumbnail_height FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
@@ -177,7 +177,7 @@ async function getTenantAiSettings(env: Env, tenantId: string) {
 
 async function ensureTenantAiReady(env: Env, tenantId: string) {
   await getTenantAiSettings(env, tenantId);
-  const key = await env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status = 'ACTIVE' AND api_key <> '' AND base_url <> '' LIMIT 1")
+  const key = await env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status = 'ACTIVE' AND api_key <> '' AND text_base_url <> '' AND image_base_url <> '' LIMIT 1")
     .bind(tenantId).first<{ id: string }>();
   if (!key) throw new Error('请先添加并启用 AI API Key');
 }
@@ -191,7 +191,7 @@ function maskApiKey(apiKey: string) {
 async function reserveAiKey(env: Env, tenantId: string): Promise<AiKeyLease | null> {
   const candidates = await env.DB.prepare(`SELECT id, api_key, max_concurrency, running_count
     FROM ai_api_keys
-    WHERE tenant_id = ? AND status = 'ACTIVE' AND api_key <> '' AND base_url <> '' AND running_count < max_concurrency
+    WHERE tenant_id = ? AND status = 'ACTIVE' AND api_key <> '' AND text_base_url <> '' AND image_base_url <> '' AND running_count < max_concurrency
     ORDER BY (running_count * 1.0 / max_concurrency) ASC,
       CASE WHEN last_assigned_at IS NULL THEN 0 ELSE 1 END ASC,
       last_assigned_at ASC, created_at ASC
@@ -213,11 +213,11 @@ async function releaseAiKey(env: Env, tenantId: string, keyId: string) {
 async function loadAiRuntime(env: Env, tenantId: string, keyId: string): Promise<AiRuntime> {
   const [settings, key] = await Promise.all([
     getTenantAiSettings(env, tenantId),
-    env.DB.prepare("SELECT id, api_key, base_url FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' AND api_key <> '' AND base_url <> '' LIMIT 1")
-      .bind(keyId, tenantId).first<{ id: string; api_key: string; base_url: string }>(),
+    env.DB.prepare("SELECT id, api_key, text_base_url, image_base_url FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' AND api_key <> '' AND text_base_url <> '' AND image_base_url <> '' LIMIT 1")
+      .bind(keyId, tenantId).first<{ id: string; api_key: string; text_base_url: string; image_base_url: string }>(),
   ]);
   if (!key) throw new Error('任务使用的 AI API Key 不存在');
-  return { ...settings, base_url: key.base_url, key_id: key.id, api_key: key.api_key };
+  return { ...settings, text_base_url: key.text_base_url, image_base_url: key.image_base_url, key_id: key.id, api_key: key.api_key };
 }
 function aiEndpoint(baseUrl: string, path: string) { return `${baseUrl.replace(/\/+$/, '')}/${path}`; }
 type ContentFormat = 'BRIEF' | 'STEPS' | 'PITFALLS' | 'COMPARE' | 'TROUBLESHOOT';
@@ -333,7 +333,7 @@ async function aiText(runtime: AiRuntime, user: string, system = telegramSystemP
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), AI_TEXT_TIMEOUT_MS);
   try {
-    const response = await fetch(aiEndpoint(runtime.base_url, 'chat/completions'), {
+    const response = await fetch(aiEndpoint(runtime.text_base_url, 'chat/completions'), {
       method: 'POST',
       headers: { authorization: `Bearer ${runtime.api_key}`, 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -423,7 +423,7 @@ function aliyunImageUrl(payload: AliyunImageTask) {
 
 async function submitAliyunImageTask(runtime: AiRuntime, prompt: string, width: number, height: number) {
   const qwenImage3 = /^qwen-image-3(?:\.|-|$)/i.test(runtime.image_model);
-  const apiBase = aliyunApiBase(runtime.base_url);
+  const apiBase = aliyunApiBase(runtime.image_base_url);
   const endpoint = qwenImage3
     ? `${apiBase}/services/aigc/image-generation/generation`
     : `${apiBase}/services/aigc/text2image/image-synthesis`;
@@ -455,7 +455,7 @@ async function submitAliyunImageTask(runtime: AiRuntime, prompt: string, width: 
 }
 
 async function queryAliyunImageTask(runtime: AiRuntime, taskId: string) {
-  const response = await fetch(`${aliyunApiBase(runtime.base_url)}/tasks/${encodeURIComponent(taskId)}`, {
+  const response = await fetch(`${aliyunApiBase(runtime.image_base_url)}/tasks/${encodeURIComponent(taskId)}`, {
     headers: { authorization: `Bearer ${runtime.api_key}` },
     signal: AbortSignal.timeout(30_000),
   });
@@ -592,7 +592,7 @@ async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: stri
     const timestamp = now();
     const nextPollAt = futureIso(IMAGE_POLL_INTERVAL_SECONDS * 1000);
     await env.DB.prepare("UPDATE ai_thumbnails SET prompt = ?, provider_task_id = ?, provider_request_id = ?, provider_status = ?, provider_submitted_at = ?, provider_base_url = ?, provider_model = ?, poll_count = 0, next_poll_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'RUNNING'")
-      .bind(prompt, task.taskId, task.requestId, task.status, timestamp, runtime.base_url, runtime.image_model, nextPollAt, timestamp, row.id, tenantId).run();
+      .bind(prompt, task.taskId, task.requestId, task.status, timestamp, runtime.image_base_url, runtime.image_model, nextPollAt, timestamp, row.id, tenantId).run();
     if (!(await dispatchProductionJob(env, { type: 'thumbnail-poll', tenantId, thumbnailId: row.id }, IMAGE_POLL_INTERVAL_SECONDS))) {
       throw new Error('图片状态查询队列不可用');
     }
@@ -615,7 +615,7 @@ async function processThumbnailPollJob(env: Env, tenantId: string, thumbnailId: 
   if (!row?.provider_task_id || !row.ai_key_id) return 'done';
   try {
     const currentRuntime = await loadAiRuntime(env, tenantId, row.ai_key_id);
-    const runtime = { ...currentRuntime, base_url: row.provider_base_url || currentRuntime.base_url, image_model: row.provider_model || currentRuntime.image_model };
+    const runtime = { ...currentRuntime, image_base_url: row.provider_base_url || currentRuntime.image_base_url, image_model: row.provider_model || currentRuntime.image_model };
     const submittedAt = Date.parse(row.provider_submitted_at ?? '');
     if ((Number.isFinite(submittedAt) && Date.now() - submittedAt > IMAGE_TASK_TIMEOUT_MS) || row.poll_count >= IMAGE_MAX_POLLS) {
       throw new Error('阿里云图片任务超过 20 分钟仍未完成');
@@ -951,9 +951,9 @@ async function recoverPendingThumbnailPolls(env: Env) {
 
 async function redispatchQueuedAiJobs(env: Env) {
   const [titles, articles, thumbnails] = await Promise.all([
-    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.text_base_url <> '' AND candidate_key.image_base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.text_base_url <> '' AND candidate_key.image_base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.api_key <> '' AND candidate_key.text_base_url <> '' AND candidate_key.image_base_url <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
   ]);
   const jobs: ProductionJob[] = [
     ...(titles.results ?? []).map((row): TitleJob => ({ type: 'title', tenantId: row.tenant_id, categoryId: row.category_id, titleId: row.id })),
@@ -1605,7 +1605,7 @@ function registerApi(prefix: string) {
     const [settings, keys, counts] = await Promise.all([
       c.env.DB.prepare('SELECT provider, text_model, image_model, thumbnail_width, thumbnail_height, updated_at FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
         .bind(tenantId).first<Record<string, unknown>>(),
-      c.env.DB.prepare("SELECT id, base_url, key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' ORDER BY created_at ASC")
+      c.env.DB.prepare("SELECT id, text_base_url, image_base_url, key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' ORDER BY created_at ASC")
         .bind(tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare(`SELECT
         (SELECT COUNT(*) FROM ai_titles WHERE tenant_id = ? AND status = 'QUEUED') +
@@ -1618,7 +1618,8 @@ function registerApi(prefix: string) {
     ]);
     const mappedKeys = (keys.results ?? []).map((row) => ({
       id: String(row.id),
-      baseUrl: String(row.base_url),
+      textBaseUrl: String(row.text_base_url),
+      imageBaseUrl: String(row.image_base_url),
       keyHint: String(row.key_hint),
       maxConcurrency: Number(row.max_concurrency),
       runningCount: Number(row.running_count),
@@ -1661,7 +1662,7 @@ function registerApi(prefix: string) {
 
   app.post(`${prefix}/ai-keys`, async (c) => {
     if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
-    const parsed = z.object({ baseUrl: z.string().url().startsWith('https://').max(300), apiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }).safeParse(await c.req.json().catch(() => null));
+    const parsed = z.object({ textBaseUrl: z.string().url().startsWith('https://').max(300), imageBaseUrl: z.string().url().startsWith('https://').max(300), apiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '接口地址、API Key 或并发数格式不正确' }, 400);
     const tenantId = c.get('tenantId');
     const count = await c.env.DB.prepare("SELECT COUNT(*) AS total FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED'").bind(tenantId).first<{ total: number }>();
@@ -1669,21 +1670,22 @@ function registerApi(prefix: string) {
     const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND api_key = ? AND status <> 'DELETED' LIMIT 1").bind(tenantId, parsed.data.apiKey).first();
     if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
     const id = newId('aikey'); const timestamp = now(); const keyHint = maskApiKey(parsed.data.apiKey);
-    const baseUrl = parsed.data.baseUrl.replace(/\/+$/, '');
-    await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, base_url, api_key, key_hint, max_concurrency, running_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)")
-      .bind(id, tenantId, baseUrl, parsed.data.apiKey, keyHint, parsed.data.maxConcurrency, parsed.data.status, timestamp, timestamp).run();
-    return c.json({ data: { id, baseUrl, keyHint, maxConcurrency: parsed.data.maxConcurrency, runningCount: 0, availableConcurrency: parsed.data.maxConcurrency, status: parsed.data.status, createdAt: timestamp, updatedAt: timestamp } }, 201);
+    const textBaseUrl = parsed.data.textBaseUrl.replace(/\/+$/, '');
+    const imageBaseUrl = parsed.data.imageBaseUrl.replace(/\/+$/, '');
+    await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, base_url, text_base_url, image_base_url, api_key, key_hint, max_concurrency, running_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)")
+      .bind(id, tenantId, textBaseUrl, textBaseUrl, imageBaseUrl, parsed.data.apiKey, keyHint, parsed.data.maxConcurrency, parsed.data.status, timestamp, timestamp).run();
+    return c.json({ data: { id, textBaseUrl, imageBaseUrl, keyHint, maxConcurrency: parsed.data.maxConcurrency, runningCount: 0, availableConcurrency: parsed.data.maxConcurrency, status: parsed.data.status, createdAt: timestamp, updatedAt: timestamp } }, 201);
   });
 
   app.patch(`${prefix}/ai-keys/:keyId`, async (c) => {
     if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
-    const parsed = z.object({ baseUrl: z.string().url().startsWith('https://').max(300).optional(), apiKey: z.string().trim().min(10).max(500).optional(), maxConcurrency: z.number().int().min(1).max(100).optional(), status: z.enum(['ACTIVE', 'INACTIVE']).optional() }).refine((input) => Object.keys(input).length > 0).safeParse(await c.req.json().catch(() => null));
+    const parsed = z.object({ textBaseUrl: z.string().url().startsWith('https://').max(300).optional(), imageBaseUrl: z.string().url().startsWith('https://').max(300).optional(), apiKey: z.string().trim().min(10).max(500).optional(), maxConcurrency: z.number().int().min(1).max(100).optional(), status: z.enum(['ACTIVE', 'INACTIVE']).optional() }).refine((input) => Object.keys(input).length > 0).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: 'API Key 更新内容不正确' }, 400);
     const tenantId = c.get('tenantId'); const keyId = c.req.param('keyId');
-    const current = await c.env.DB.prepare("SELECT id, base_url, api_key, key_hint, max_concurrency, running_count, status, created_at FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
+    const current = await c.env.DB.prepare("SELECT id, text_base_url, image_base_url, api_key, key_hint, max_concurrency, running_count, status, created_at FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
       .bind(keyId, tenantId).first<Record<string, unknown>>();
     if (!current) return c.json({ error: 'not_found', message: 'API Key 不存在' }, 404);
-    if ((parsed.data.apiKey || parsed.data.baseUrl) && Number(current.running_count) > 0) return c.json({ error: 'key_in_use', message: '该 API Key 仍有运行中的任务，暂时不能更换密钥或接口地址' }, 409);
+    if ((parsed.data.apiKey || parsed.data.textBaseUrl || parsed.data.imageBaseUrl) && Number(current.running_count) > 0) return c.json({ error: 'key_in_use', message: '该 API Key 仍有运行中的任务，暂时不能更换密钥或接口地址' }, 409);
     if (parsed.data.maxConcurrency !== undefined && parsed.data.maxConcurrency < Number(current.running_count)) {
       return c.json({ error: 'concurrency_in_use', message: `并发上限不能低于当前运行数 ${Number(current.running_count)}` }, 409);
     }
@@ -1691,12 +1693,15 @@ function registerApi(prefix: string) {
       const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND api_key = ? AND id <> ? AND status <> 'DELETED' LIMIT 1").bind(tenantId, parsed.data.apiKey, keyId).first();
       if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
     }
-    const apiKey = parsed.data.apiKey ?? String(current.api_key); const baseUrl = (parsed.data.baseUrl ?? String(current.base_url)).replace(/\/+$/, ''); const timestamp = now();
-    await c.env.DB.prepare('UPDATE ai_api_keys SET base_url = ?, api_key = ?, key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-      .bind(baseUrl, apiKey, maskApiKey(apiKey), parsed.data.maxConcurrency ?? Number(current.max_concurrency), parsed.data.status ?? String(current.status), timestamp, keyId, tenantId).run();
+    const apiKey = parsed.data.apiKey ?? String(current.api_key);
+    const textBaseUrl = (parsed.data.textBaseUrl ?? String(current.text_base_url)).replace(/\/+$/, '');
+    const imageBaseUrl = (parsed.data.imageBaseUrl ?? String(current.image_base_url)).replace(/\/+$/, '');
+    const timestamp = now();
+    await c.env.DB.prepare('UPDATE ai_api_keys SET base_url = ?, text_base_url = ?, image_base_url = ?, api_key = ?, key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+      .bind(textBaseUrl, textBaseUrl, imageBaseUrl, apiKey, maskApiKey(apiKey), parsed.data.maxConcurrency ?? Number(current.max_concurrency), parsed.data.status ?? String(current.status), timestamp, keyId, tenantId).run();
     const maxConcurrency = parsed.data.maxConcurrency ?? Number(current.max_concurrency);
     const runningCount = Number(current.running_count);
-    return c.json({ data: { id: keyId, baseUrl, keyHint: maskApiKey(apiKey), maxConcurrency, runningCount, availableConcurrency: Math.max(maxConcurrency - runningCount, 0), status: parsed.data.status ?? String(current.status), createdAt: String(current.created_at), updatedAt: timestamp } });
+    return c.json({ data: { id: keyId, textBaseUrl, imageBaseUrl, keyHint: maskApiKey(apiKey), maxConcurrency, runningCount, availableConcurrency: Math.max(maxConcurrency - runningCount, 0), status: parsed.data.status ?? String(current.status), createdAt: String(current.created_at), updatedAt: timestamp } });
   });
 
   app.delete(`${prefix}/ai-keys/:keyId`, async (c) => {
@@ -1710,7 +1715,7 @@ function registerApi(prefix: string) {
       (SELECT COUNT(*) FROM ai_thumbnails WHERE tenant_id = ? AND ai_key_id = ? AND status = 'RUNNING') AS total`)
       .bind(tenantId, keyId, tenantId, keyId, tenantId, keyId).first<{ total: number }>();
     if (Number(key.running_count) > 0 || Number(activeTasks?.total ?? 0) > 0) return c.json({ error: 'key_in_use', message: '该 API Key 仍有运行中的任务，暂时不能删除' }, 409);
-    await c.env.DB.prepare("UPDATE ai_api_keys SET base_url = '', api_key = '', running_count = 0, status = 'DELETED', updated_at = ? WHERE id = ? AND tenant_id = ?")
+    await c.env.DB.prepare("UPDATE ai_api_keys SET base_url = '', text_base_url = '', image_base_url = '', api_key = '', running_count = 0, status = 'DELETED', updated_at = ? WHERE id = ? AND tenant_id = ?")
       .bind(now(), keyId, tenantId).run();
     return c.json({ data: { id: keyId, deleted: true } });
   });
