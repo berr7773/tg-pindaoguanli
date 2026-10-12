@@ -88,11 +88,14 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   }, [articles]);
   const latestThumbByArticle = useMemo(() => {
     const map = new Map<string, AiThumbnail>();
-    for (const item of [...thumbnails].reverse()) map.set(item.articleId, item);
+    for (const item of thumbnails) {
+      const current = map.get(item.articleId);
+      if (!current || item.updatedAt > current.updatedAt) map.set(item.articleId, item);
+    }
     return map;
   }, [thumbnails]);
   const articleStatusForTitle = (item: AiTitle) => latestArticleByTitle.get(item.id)?.status ?? item.articleStatus;
-  const completedArticleIds = useMemo(() => new Set(thumbnails.filter((item) => item.status === 'COMPLETED').map((item) => item.articleId)), [thumbnails]);
+  const thumbnailStatusForArticle = (item: AiArticle) => latestThumbByArticle.get(item.id)?.status ?? item.thumbnailStatus;
   const unusedTitles = useMemo(() => titles.filter((item) => {
     if (item.status !== 'COMPLETED') return false;
     const articleStatus = articleStatusForTitle(item);
@@ -103,17 +106,17 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
     return articleStatus === 'QUEUED' || articleStatus === 'RUNNING' || articleStatus === 'COMPLETED';
   }), [titles, latestArticleByTitle]);
   const openTitles = useMemo(() => titles.filter((item) => !usedTitles.some((used) => used.id === item.id)), [titles, usedTitles]);
-  const unusedArticles = useMemo(() => articles.filter((item) => item.status !== 'COMPLETED' || !completedArticleIds.has(item.id)), [articles, completedArticleIds]);
-  const usedArticles = useMemo(() => articles.filter((item) => item.status === 'COMPLETED' && completedArticleIds.has(item.id)), [articles, completedArticleIds]);
+  const unusedArticles = useMemo(() => articles.filter((item) => item.status !== 'COMPLETED' || thumbnailStatusForArticle(item) !== 'COMPLETED'), [articles, latestThumbByArticle]);
+  const usedArticles = useMemo(() => articles.filter((item) => item.status === 'COMPLETED' && thumbnailStatusForArticle(item) === 'COMPLETED'), [articles, latestThumbByArticle]);
   const selectableArticleIds = useMemo(() => unusedArticles.filter((item) => {
     if (item.status !== 'COMPLETED') return false;
-    const thumb = latestThumbByArticle.get(item.id);
-    return !thumb || thumb.status === 'FAILED';
+    const thumbnailStatus = thumbnailStatusForArticle(item);
+    return !thumbnailStatus || thumbnailStatus === 'FAILED';
   }).map((item) => item.id), [unusedArticles, latestThumbByArticle]);
   const retryableCount = useMemo(() => selectedArticleIds.filter((id) => {
-    const thumb = latestThumbByArticle.get(id);
-    return thumb?.status === 'FAILED';
-  }).length, [selectedArticleIds, latestThumbByArticle]);
+    const article = articles.find((item) => item.id === id);
+    return article ? thumbnailStatusForArticle(article) === 'FAILED' : false;
+  }).length, [selectedArticleIds, articles, latestThumbByArticle]);
   const unusedThumbs = useMemo(() => thumbnails.filter((item) => item.status !== 'COMPLETED'), [thumbnails]);
   const usedThumbs = useMemo(() => thumbnails.filter((item) => item.status === 'COMPLETED'), [thumbnails]);
   const failedTitles = useMemo(() => titles.filter((item) => item.status === 'FAILED'), [titles]);
@@ -311,12 +314,13 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
 
   async function createThumbnails(articleIds?: string[]) {
     const ids = (articleIds ?? selectedArticleIds).filter((id) => selectableArticleIds.includes(id));
-    if (!ids.length) { message.warning('请先勾选未配图、排队中、生成中或失败的内容'); return; }
+    if (!ids.length) { message.warning('请先勾选未配图或配图失败的内容'); return; }
     setEnqueueing(true);
     try {
       const next = await generateThumbnails(category.id, ids);
       if (!next.length) {
-        message.info('这些内容已有配图或正在生成');
+        setSelectedArticleIds([]);
+        message.info('所选内容已存在排队中、生成中或已完成的配图任务，无需重复生成');
         await load();
         return;
       }
@@ -384,8 +388,12 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
       if (item.status === 'FAILED') return aiStatusTag(item.status, '已完成', item.errorMessage);
       if (item.status !== 'COMPLETED') return aiStatusTag(item.status, '已完成', item.errorMessage);
       const thumb = latestThumbByArticle.get(item.id);
-      if (thumb?.status === 'FAILED') return <Space size={4}>{thumbStatusTag(thumb)}<Button type="link" size="small" loading={enqueueing} onClick={() => void createThumbnails([item.id])}>重试配图</Button></Space>;
-      return thumbStatusTag(thumb);
+      const thumbnailStatus = thumb?.status ?? item.thumbnailStatus;
+      const thumbnailErrorMessage = thumb?.errorMessage ?? item.thumbnailErrorMessage;
+      if (thumbnailStatus === 'FAILED') return <Space size={4}>{aiStatusTag('FAILED', '已配图', thumbnailErrorMessage)}<Button type="link" size="small" loading={enqueueing} onClick={() => void createThumbnails([item.id])}>重试配图</Button></Space>;
+      if (thumbnailStatus === 'QUEUED' || thumbnailStatus === 'RUNNING') return aiStatusTag(thumbnailStatus, '已配图', thumbnailErrorMessage);
+      if (thumbnailStatus === 'COMPLETED') return <Tag color="success">已配图</Tag>;
+      return <Tag>待配图</Tag>;
     } },
   ];
   const usedContentColumns: ColumnsType<AiArticle> = [
@@ -397,7 +405,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
   const counts = {
     titles: titles.length,
     articles: articles.length,
-    thumbs: completedArticleIds.size,
+    thumbs: usedArticles.length,
     posts: usedArticles.length,
   };
   const queueHint = hasPendingWork
@@ -513,7 +521,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
       {step === 2 && (
         <Card size="small" className="ai-step-card">
           <div className="ai-action-bar">
-            <Text>勾选未配图、排队中、生成中或失败的内容。已选 {selectedArticleIds.length} 篇</Text>
+            <Text>勾选未配图或配图失败的内容。排队中、生成中和已配图内容不可重复提交。已选 {selectedArticleIds.length} 篇</Text>
             <Space wrap>
               <Button onClick={() => goStep(1)}>返回内容</Button>
               <Button type="primary" icon={<PictureOutlined />} disabled={!selectedArticleIds.length} loading={enqueueing} onClick={() => void createThumbnails()}>{retryableCount ? '重试配图' : '生成缩略图'}</Button>

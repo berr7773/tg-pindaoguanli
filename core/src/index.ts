@@ -1166,7 +1166,20 @@ function mapAiTitle(row: Record<string, unknown>) {
     ...mapAiJobState(row),
   };
 }
-function mapAiArticle(row: Record<string, unknown>) { return { id: String(row.id), categoryId: String(row.category_id), titleId: String(row.title_id), title: String(row.title), content: String(row.content), ...mapAiJobState(row) }; }
+function mapAiArticle(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    categoryId: String(row.category_id),
+    titleId: String(row.title_id),
+    title: String(row.title),
+    content: String(row.content),
+    thumbnailId: row.thumbnail_id ? String(row.thumbnail_id) : null,
+    thumbnailStatus: row.thumbnail_status ? String(row.thumbnail_status) : null,
+    thumbnailErrorMessage: row.thumbnail_error_message ? String(row.thumbnail_error_message) : null,
+    thumbnailAssetUrl: row.thumbnail_asset_url ? String(row.thumbnail_asset_url) : null,
+    ...mapAiJobState(row),
+  };
+}
 function mapAiThumbnail(row: Record<string, unknown>) { return { id: String(row.id), categoryId: String(row.category_id), articleId: String(row.article_id), articleTitle: String(row.article_title), prompt: String(row.prompt), assetUrl: String(row.asset_url), providerStatus: row.provider_status ? String(row.provider_status) : null, ...mapAiJobState(row) }; }
 function toCategory(row: Record<string, unknown>, resources: Record<string, unknown[]>) {
   return { id: String(row.id), parentId: row.parent_id ? String(row.parent_id) : null, name: String(row.name), description: row.description ? String(row.description) : null, color: String(row.color), status: String(row.status), contentPrompt: row.content_prompt ? String(row.content_prompt) : null, contentFormat: row.content_format ? String(row.content_format) : null, publishIntervalHours: Number(row.publish_interval_hours ?? 0), updatedAt: String(row.updated_at), bots: resources.bots ?? [], buttons: resources.buttons ?? [], channels: resources.channels ?? [], buttonTemplates: resources['button-templates'] ?? [] };
@@ -2548,7 +2561,15 @@ function registerApi(prefix: string) {
         FROM (SELECT * FROM ai_titles WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200) title
         LEFT JOIN ai_articles article ON article.title_id = title.id AND article.tenant_id = title.tenant_id
         ORDER BY title.created_at DESC`).bind(categoryId, tenantId).all<Record<string, unknown>>(),
-      c.env.DB.prepare('SELECT * FROM ai_articles WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200').bind(categoryId, tenantId).all<Record<string, unknown>>(),
+      c.env.DB.prepare(`SELECT article.*, thumbnail.id AS thumbnail_id, thumbnail.status AS thumbnail_status,
+          thumbnail.error_message AS thumbnail_error_message, thumbnail.asset_url AS thumbnail_asset_url
+        FROM (SELECT * FROM ai_articles WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200) article
+        LEFT JOIN ai_thumbnails thumbnail ON thumbnail.id = (
+          SELECT candidate.id FROM ai_thumbnails candidate
+          WHERE candidate.article_id = article.id AND candidate.tenant_id = article.tenant_id AND candidate.category_id = article.category_id
+          ORDER BY COALESCE(candidate.updated_at, candidate.created_at) DESC, candidate.created_at DESC LIMIT 1
+        )
+        ORDER BY article.created_at DESC`).bind(categoryId, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare('SELECT * FROM ai_thumbnails WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200').bind(categoryId, tenantId).all<Record<string, unknown>>(),
     ]);
     return c.json({ data: { titles: (titles.results ?? []).map(mapAiTitle), articles: (articles.results ?? []).map(mapAiArticle), thumbnails: (thumbnails.results ?? []).map(mapAiThumbnail) } });

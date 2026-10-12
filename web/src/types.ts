@@ -174,6 +174,10 @@ export interface AiArticle extends AiJobState {
   titleId: string;
   title: string;
   content: string;
+  thumbnailId: string | null;
+  thumbnailStatus: AiStatus | null;
+  thumbnailErrorMessage: string | null;
+  thumbnailAssetUrl: string | null;
 }
 
 export interface AiThumbnail extends AiJobState {
