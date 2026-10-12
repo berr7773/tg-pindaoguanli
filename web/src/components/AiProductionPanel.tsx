@@ -91,13 +91,17 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
     for (const item of [...thumbnails].reverse()) map.set(item.articleId, item);
     return map;
   }, [thumbnails]);
+  const articleStatusForTitle = (item: AiTitle) => latestArticleByTitle.get(item.id)?.status ?? item.articleStatus;
   const completedArticleIds = useMemo(() => new Set(thumbnails.filter((item) => item.status === 'COMPLETED').map((item) => item.articleId)), [thumbnails]);
   const unusedTitles = useMemo(() => titles.filter((item) => {
     if (item.status !== 'COMPLETED') return false;
-    const article = latestArticleByTitle.get(item.id);
-    return !article || article.status === 'FAILED';
+    const articleStatus = articleStatusForTitle(item);
+    return !articleStatus || articleStatus === 'FAILED';
   }), [titles, latestArticleByTitle]);
-  const usedTitles = useMemo(() => titles.filter((item) => latestArticleByTitle.get(item.id)?.status === 'COMPLETED'), [titles, latestArticleByTitle]);
+  const usedTitles = useMemo(() => titles.filter((item) => {
+    const articleStatus = articleStatusForTitle(item);
+    return articleStatus === 'QUEUED' || articleStatus === 'RUNNING' || articleStatus === 'COMPLETED';
+  }), [titles, latestArticleByTitle]);
   const openTitles = useMemo(() => titles.filter((item) => !usedTitles.some((used) => used.id === item.id)), [titles, usedTitles]);
   const unusedArticles = useMemo(() => articles.filter((item) => item.status !== 'COMPLETED' || !completedArticleIds.has(item.id)), [articles, completedArticleIds]);
   const usedArticles = useMemo(() => articles.filter((item) => item.status === 'COMPLETED' && completedArticleIds.has(item.id)), [articles, completedArticleIds]);
@@ -287,7 +291,8 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
     try {
       const next = await generateArticles(category.id, ids);
       if (!next.length) {
-        message.info('勾选的标题都已生成过内容');
+        setSelectedTitleIds([]);
+        message.info('所选标题已存在排队中、生成中或已完成的内容任务，无需重复生成');
         await load();
         return;
       }
@@ -353,9 +358,11 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
       if (item.status === 'FAILED') return <Space size={4}>{aiStatusTag(item.status, '已完成', item.errorMessage)}<Button type="link" size="small" loading={enqueueing} onClick={() => void retryTitle(item.id)}>重试标题</Button></Space>;
       if (item.status !== 'COMPLETED') return aiStatusTag(item.status, '已完成', item.errorMessage);
       const article = latestArticleByTitle.get(item.id);
-      if (!article) return <Tag>待写</Tag>;
-      if (article.status === 'FAILED') return <Space size={4}>{aiStatusTag('FAILED', '已完成', article.errorMessage)}<Button type="link" size="small" loading={enqueueing} onClick={() => void createArticles([item.id])}>重试正文</Button></Space>;
-      if (isPendingAi(article)) return aiStatusTag(article.status, '已完成', article.errorMessage);
+      const articleStatus = article?.status ?? item.articleStatus;
+      const articleErrorMessage = article?.errorMessage ?? item.articleErrorMessage;
+      if (!articleStatus) return <Tag>待写</Tag>;
+      if (articleStatus === 'FAILED') return <Space size={4}>{aiStatusTag('FAILED', '已完成', articleErrorMessage)}<Button type="link" size="small" loading={enqueueing} onClick={() => void createArticles([item.id])}>重试正文</Button></Space>;
+      if (articleStatus === 'QUEUED' || articleStatus === 'RUNNING') return aiStatusTag(articleStatus, '已完成', articleErrorMessage);
       return <Tag>待写</Tag>;
     } },
   ];
@@ -363,7 +370,12 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
     { title: '标题', dataIndex: 'title', key: 'title', render: (value: string) => <Text type="secondary">{value}</Text> },
     { title: '主题', dataIndex: 'topic', key: 'topic', width: 160, render: (value: string) => <Tag>{value}</Tag> },
     { title: '时间', key: 'time', width: 180, render: (_, item) => <Text type="secondary">{titleTaskTime(item)}</Text> },
-    { title: '内容', key: 'article', width: 130, render: () => <Tag color="default">已生成内容</Tag> },
+    { title: '内容', key: 'article', width: 130, render: (_, item) => {
+      const articleStatus = articleStatusForTitle(item);
+      if (articleStatus === 'QUEUED') return <Tag color="processing">内容排队中</Tag>;
+      if (articleStatus === 'RUNNING') return <Tag color="processing">内容生成中</Tag>;
+      return <Tag color="default">已生成内容</Tag>;
+    } },
   ];
   const unusedContentColumns: ColumnsType<AiArticle> = [
     { title: '标题', dataIndex: 'title', key: 'title', width: 240, render: (value: string) => <Text strong>{value}</Text> },
@@ -464,7 +476,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
           <Table className="ai-step-table" rowKey="id" size="small" columns={unusedTitleColumns} dataSource={openTitles} pagination={{ pageSize: 8 }} scroll={{ x: 900 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有未使用的标题" /> }} />
           {usedTitles.length > 0 && (
             <div className="ai-used-block">
-              <Text type="secondary">已使用（已生成内容，不可再勾选）</Text>
+              <Text type="secondary">已有内容任务（不可重复生成）</Text>
               <Table className="ai-step-table" rowKey="id" size="small" columns={usedTitleColumns} dataSource={usedTitles} pagination={{ pageSize: 8 }} scroll={{ x: 820 }} />
             </div>
           )}
@@ -490,7 +502,7 @@ export default function AiProductionPanel({ category, parent, onChanged, onThumb
               <Table rowKey="id" size="small" columns={unusedTitleColumns} dataSource={openTitles} rowSelection={{ selectedRowKeys: selectedTitleIds, onChange: (keys) => setSelectedTitleIds(keys.map(String)), getCheckboxProps: (item) => ({ disabled: !unusedTitles.some((title) => title.id === item.id) }) }} pagination={{ pageSize: 8 }} scroll={{ x: 900 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未使用的标题已全部生成内容" /> }} />
               {usedTitles.length > 0 && (
                 <div className="ai-used-block">
-                  <Text type="secondary">已使用（已生成内容，不可再勾选）</Text>
+                  <Text type="secondary">已有内容任务（不可重复生成）</Text>
                   <Table rowKey="id" size="small" columns={usedTitleColumns} dataSource={usedTitles} pagination={{ pageSize: 8 }} scroll={{ x: 820 }} />
                 </div>
               )}

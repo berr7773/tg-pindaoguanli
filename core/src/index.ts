@@ -1154,7 +1154,18 @@ function mapAiJobState(row: Record<string, unknown>) {
     createdAt: String(row.created_at),
   };
 }
-function mapAiTitle(row: Record<string, unknown>) { return { id: String(row.id), categoryId: String(row.category_id), topic: String(row.topic), title: String(row.title), ...mapAiJobState(row) }; }
+function mapAiTitle(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    categoryId: String(row.category_id),
+    topic: String(row.topic),
+    title: String(row.title),
+    articleId: row.article_id ? String(row.article_id) : null,
+    articleStatus: row.article_status ? String(row.article_status) : null,
+    articleErrorMessage: row.article_error_message ? String(row.article_error_message) : null,
+    ...mapAiJobState(row),
+  };
+}
 function mapAiArticle(row: Record<string, unknown>) { return { id: String(row.id), categoryId: String(row.category_id), titleId: String(row.title_id), title: String(row.title), content: String(row.content), ...mapAiJobState(row) }; }
 function mapAiThumbnail(row: Record<string, unknown>) { return { id: String(row.id), categoryId: String(row.category_id), articleId: String(row.article_id), articleTitle: String(row.article_title), prompt: String(row.prompt), assetUrl: String(row.asset_url), providerStatus: row.provider_status ? String(row.provider_status) : null, ...mapAiJobState(row) }; }
 function toCategory(row: Record<string, unknown>, resources: Record<string, unknown[]>) {
@@ -2533,7 +2544,10 @@ function registerApi(prefix: string) {
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '内容生产只属于二级分类' }, 409);
     const [titles, articles, thumbnails] = await Promise.all([
-      c.env.DB.prepare('SELECT * FROM ai_titles WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200').bind(categoryId, tenantId).all<Record<string, unknown>>(),
+      c.env.DB.prepare(`SELECT title.*, article.id AS article_id, article.status AS article_status, article.error_message AS article_error_message
+        FROM (SELECT * FROM ai_titles WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200) title
+        LEFT JOIN ai_articles article ON article.title_id = title.id AND article.tenant_id = title.tenant_id
+        ORDER BY title.created_at DESC`).bind(categoryId, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare('SELECT * FROM ai_articles WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200').bind(categoryId, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare('SELECT * FROM ai_thumbnails WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 200').bind(categoryId, tenantId).all<Record<string, unknown>>(),
     ]);

@@ -163,6 +163,9 @@ export interface AiTitle extends AiJobState {
   categoryId: string;
   title: string;
   topic: string;
+  articleId: string | null;
+  articleStatus: AiStatus | null;
+  articleErrorMessage: string | null;
 }
 
 export interface AiArticle extends AiJobState {
