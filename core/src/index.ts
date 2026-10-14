@@ -1536,16 +1536,22 @@ async function publishAdPost(env: Env, tenantId: string, categoryId: string, adI
 }
 
 async function drainDueAdPublishes(env: Env) {
-  const categories = await env.DB.prepare("SELECT id, tenant_id, ad_interval_hours, ad_last_published_at FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND ad_pool_enabled = 1 AND ad_interval_hours > 0").all<{ id: string; tenant_id: string; ad_interval_hours: number; ad_last_published_at: string | null }>();
+  const categories = await env.DB.prepare("SELECT id, tenant_id, ad_interval_hours, ad_last_published_at, ad_rotation_created_at, ad_rotation_id FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND ad_pool_enabled = 1 AND ad_interval_hours > 0").all<{ id: string; tenant_id: string; ad_interval_hours: number; ad_last_published_at: string | null; ad_rotation_created_at: string | null; ad_rotation_id: string | null }>();
   for (const category of categories.results ?? []) {
     const intervalHours = Number(category.ad_interval_hours ?? 0);
     if (intervalHours <= 0) continue;
     if (category.ad_last_published_at && Date.now() - Date.parse(category.ad_last_published_at) < intervalHours * 60 * 60 * 1000) continue;
-    const ad = await env.DB.prepare("SELECT id, name FROM ad_posts WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY last_published_at ASC, created_at ASC LIMIT 1").bind(category.id, category.tenant_id).first<{ id: string; name: string }>();
+    // Keep the cursor's ordering key even if its advertisement is later deleted.
+    let ad = category.ad_rotation_created_at && category.ad_rotation_id
+      ? await env.DB.prepare("SELECT id, name, created_at FROM ad_posts WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at ASC, id ASC LIMIT 1")
+        .bind(category.id, category.tenant_id, category.ad_rotation_created_at, category.ad_rotation_created_at, category.ad_rotation_id).first<{ id: string; name: string; created_at: string }>()
+      : null;
+    if (!ad) ad = await env.DB.prepare("SELECT id, name, created_at FROM ad_posts WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC LIMIT 1")
+      .bind(category.id, category.tenant_id).first<{ id: string; name: string; created_at: string }>();
     if (!ad) continue;
     const result = await publishAdPost(env, category.tenant_id, category.id, ad.id);
     if (result.ok && result.publishedAt) {
-      await env.DB.prepare('UPDATE categories SET ad_last_published_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?').bind(result.publishedAt, now(), category.id, category.tenant_id).run();
+      await env.DB.prepare('UPDATE categories SET ad_last_published_at = ?, ad_rotation_created_at = ?, ad_rotation_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ?').bind(result.publishedAt, ad.created_at, ad.id, now(), category.id, category.tenant_id).run();
     }
     await writeGenerationLog(env.DB, category.tenant_id, category.id, 'ARTICLE', result.ok ? 'SUCCESS' : 'FAILED', ad.name, result.ok ? '广告池自动推送成功' : `广告池自动推送失败：${result.error ?? '未知错误'}`).catch(() => undefined);
   }
@@ -1585,11 +1591,11 @@ async function reservePostChannelSlot(env: Env, tenantId: string, categoryId: st
 
 async function assignPostChannel(env: Env, tenantId: string, categoryId: string, article: { id: string; assigned_channel_id: string | null }): Promise<PostChannel | null> {
   if (article.assigned_channel_id) {
-    const assigned = await env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE id = ? AND category_id = ? AND tenant_id = ? AND status = 'ACTIVE' LIMIT 1")
+    const assigned = await env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE id = ? AND category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' LIMIT 1")
       .bind(article.assigned_channel_id, categoryId, tenantId).first<{ id: string; name: string; chat_id: string }>();
     if (assigned) return { id: assigned.id, name: assigned.name, chatId: assigned.chat_id };
   }
-  const channels = await env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC")
+  const channels = await env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC")
     .bind(categoryId, tenantId).all<{ id: string; name: string; chat_id: string }>();
   const targets = channels.results ?? [];
   if (!targets.length) return null;
@@ -1626,9 +1632,12 @@ async function publishCompletedArticle(env: Env, tenantId: string, categoryId: s
   let clipped = { text: '', truncated: false };
   try {
     target = await assignPostChannel(env, tenantId, categoryId, article);
-    if (!target) throw new Error('还没有启用中的频道，无法发布');
+    if (!target) throw new Error('还没有未收录且启用的频道，无法发布普通帖子');
     const photo = await loadThumbnailBytes(env, tenantId, thumb.asset_url);
     clipped = clipTelegramText(telegramPostText(article.title, article.content), photo ? 1024 : 4096);
+    const eligible = await env.DB.prepare("SELECT id FROM channels WHERE id = ? AND category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' LIMIT 1")
+      .bind(target.id, categoryId, tenantId).first();
+    if (!eligible) throw new Error('目标频道已收录或已停用，请刷新后重新分配');
     try {
       await sendTelegramPost(bot.token_ciphertext, target.chatId, clipped.text, photo, markup, silent);
     } catch (error) {
@@ -1662,7 +1671,7 @@ async function drainDuePublishes(env: Env) {
     if (category.post_last_cycle_at && Date.now() - Date.parse(category.post_last_cycle_at) < intervalMs) continue;
 
     const [channels, bot] = await Promise.all([
-      env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC")
+      env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC")
         .bind(category.id, category.tenant_id).all<{ id: string; name: string; chat_id: string }>(),
       env.DB.prepare("SELECT id FROM bots WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' LIMIT 1")
         .bind(category.parent_id, category.tenant_id).first<{ id: string }>(),
@@ -1682,6 +1691,7 @@ async function drainDuePublishes(env: Env) {
           AND channel.category_id = article.category_id
           AND channel.tenant_id = article.tenant_id
           AND channel.status = 'ACTIVE'
+          AND channel.is_collected = 0
         WHERE article.category_id = ? AND article.tenant_id = ?
           AND article.status = 'COMPLETED' AND article.published_at IS NULL
           AND article.publish_status IN ('UNSENT', 'FAILED') AND ${completePostExists}
@@ -1697,6 +1707,7 @@ async function drainDuePublishes(env: Env) {
               AND channel.category_id = article.category_id
               AND channel.tenant_id = article.tenant_id
               AND channel.status = 'ACTIVE'
+              AND channel.is_collected = 0
           )
         ORDER BY CASE article.publish_status WHEN 'FAILED' THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC
         LIMIT ?`)
@@ -2376,7 +2387,7 @@ function registerApi(prefix: string) {
       c.env.DB.prepare(`SELECT COUNT(*) AS total FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists} AND article.published_at IS NULL`).bind(categoryId, tenantId).first<{ total: number }>(),
       c.env.DB.prepare(`SELECT COUNT(*) AS total FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists} AND article.published_at IS NOT NULL`).bind(categoryId, tenantId).first<{ total: number }>(),
       c.env.DB.prepare("SELECT details.label, details.url, templates.silent FROM template_buttons details INNER JOIN button_templates templates ON templates.id = details.template_id WHERE templates.category_id = ? AND templates.tenant_id = ? AND templates.status = 'ACTIVE' ORDER BY templates.updated_at DESC, details.sort_order ASC").bind(categoryBoundary.parent_id, tenantId).all<Record<string, unknown>>(),
-      c.env.DB.prepare("SELECT id, name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
+      c.env.DB.prepare("SELECT id, name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare('SELECT publish_interval_hours, post_last_cycle_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ publish_interval_hours: number; post_last_cycle_at: string | null }>(),
     ]);
     const buttons: Array<{ label: string; url: string }> = [];
@@ -2451,7 +2462,7 @@ function registerApi(prefix: string) {
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
     const [rows, settings, channels] = await Promise.all([
-      c.env.DB.prepare('SELECT * FROM ad_posts WHERE category_id = ? AND tenant_id = ? ORDER BY created_at DESC LIMIT 100').bind(categoryId, tenantId).all<Record<string, unknown>>(),
+      c.env.DB.prepare('SELECT * FROM ad_posts WHERE category_id = ? AND tenant_id = ? ORDER BY created_at ASC, id ASC LIMIT 100').bind(categoryId, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_hours, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_hours: number; ad_last_published_at: string | null }>(),
       c.env.DB.prepare("SELECT name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 1 AND status = 'ACTIVE' ORDER BY updated_at DESC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
     ]);

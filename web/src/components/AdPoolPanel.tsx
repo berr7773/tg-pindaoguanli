@@ -38,7 +38,7 @@ function poolSummary(pool: AdPoolSettings) {
   if (!pool.enabled) return '广告池自动推送已关闭，只手动发布。';
   const last = pool.lastPublishedAt ? new Date(pool.lastPublishedAt).toLocaleString() : '尚未推送';
   const next = pool.nextEligibleAt ? new Date(pool.nextEligibleAt).toLocaleString() : '现在';
-  return `每 ${pool.intervalHours} 小时向本分类已收录且启用的频道推送一条启用中的广告 · 上次 ${last} · 下一次最早 ${next}`;
+  return `每 ${pool.intervalHours} 小时向本分类全部已收录且启用的频道推送同一条广告，按列表顺序循环 · 上次 ${last} · 下一次最早 ${next}`;
 }
 
 export default function AdPoolPanel({

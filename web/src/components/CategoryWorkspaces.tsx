@@ -346,7 +346,7 @@ function scheduleSummary(schedule?: PublishSchedule | null) {
   if (!schedule || schedule.intervalHours <= 0) return '自动发送已关闭，只手动发布。';
   const last = schedule.lastPublishedAt ? new Date(schedule.lastPublishedAt).toLocaleString() : '尚未发送';
   const next = schedule.nextEligibleAt ? new Date(schedule.nextEligibleAt).toLocaleString() : '现在';
-  return `每 ${schedule.intervalHours} 小时为全部启用频道各发送 1 条未发帖 · 上轮 ${last} · 下一轮 ${next}`;
+  return `每 ${schedule.intervalHours} 小时为全部未收录且启用的频道各发送 1 条未发帖 · 上轮 ${last} · 下一轮 ${next}`;
 }
 
 export function SecondaryCategoryWorkspace({
@@ -469,7 +469,7 @@ export function SecondaryCategoryWorkspace({
       return;
     }
     if (!post.channels.length) {
-      message.warning('还没有启用中的频道，无法发布');
+      message.warning('还没有未收录且启用的频道，无法发布普通帖子');
       setView('channels');
       return;
     }
@@ -505,7 +505,7 @@ export function SecondaryCategoryWorkspace({
     try {
       await saveResource<Channel>(category.id, 'channels', { isCollected }, channel.id);
       await onProductionChanged();
-      message.success(isCollected ? '频道已收录，将接收广告池推送' : '频道已移至未收录，不再接收广告池推送');
+      message.success(isCollected ? '频道已收录，仅接收广告池帖子' : '频道已移至未收录，仅接收普通帖子');
     } catch (error) {
       message.error(error instanceof Error ? error.message : '收录状态更新失败');
     } finally {
@@ -558,7 +558,7 @@ export function SecondaryCategoryWorkspace({
   });
   const hasChannelFilters = Boolean(channelFilters.name.trim() || channelFilters.identity.trim() || channelFilters.accountKey.trim() || channelFilters.status !== 'ALL');
   const adTargetCount = category.channels.filter((item) => item.isCollected && item.status === 'ACTIVE').length;
-  const postTargetCount = category.channels.filter((item) => item.status === 'ACTIVE').length;
+  const postTargetCount = category.channels.filter((item) => !item.isCollected && item.status === 'ACTIVE').length;
 
   const channelColumns: ColumnsType<Channel> = [
     {
@@ -588,7 +588,7 @@ export function SecondaryCategoryWorkspace({
       render: (_, item) => (
         <Space size={0} wrap={false}>
           {item.isCollected ? (
-            <Popconfirm title="将频道移至未收录？" description="此频道将不再接收广告池的手动和自动推送。" okText="移至未收录" cancelText="取消" onConfirm={() => void setChannelCollected(item, false)}>
+            <Popconfirm title="将频道移至未收录？" description="此频道将接收普通帖子，并停止接收广告池推送。" okText="移至未收录" cancelText="取消" onConfirm={() => void setChannelCollected(item, false)}>
               <Button type="link" size="small" icon={<ClockCircleOutlined />} loading={channelSavingId === item.id}>取消收录</Button>
             </Popconfirm>
           ) : (
@@ -675,7 +675,7 @@ export function SecondaryCategoryWorkspace({
               <div className="publish-summary">
                 {view === 'posts' && postLibraryTab === 'ads'
                   ? `广告帖仅发到本分类 ${adTargetCount} 个已收录且启用的频道，使用每条广告自己的按钮。`
-                  : `普通帖子每轮为全部启用频道各分配 1 条未发送帖子 · ${postTargetCount} 个启用频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
+                  : `普通帖子每轮为全部未收录且启用的频道各分配 1 条未发送帖子 · ${postTargetCount} 个目标频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
               </div>
               <Card className="workspace-panel workspace-main-panel workspace-delivery-panel" bordered={false}>
                 {view === 'posts' && (
@@ -695,8 +695,8 @@ export function SecondaryCategoryWorkspace({
                       <AdPoolPanel category={category} onPreview={onPreviewPost} refreshToken={postsTick} />
                     ) : (
                     <>
-                    {hasPosts && category.channels.length === 0 && (
-                      <Alert type="warning" showIcon className="workspace-alert" message="已有帖子，但还没有绑定频道，无法发布。" action={<Button size="small" onClick={() => setView('channels')}>去频道页绑定</Button>} />
+                    {hasPosts && postTargetCount === 0 && (
+                      <Alert type="warning" showIcon className="workspace-alert" message="没有未收录且启用的频道，无法发布普通帖子。" action={<Button size="small" onClick={() => setView('channels')}>查看频道</Button>} />
                     )}
                     <List
                       loading={postsLoading}
@@ -712,9 +712,9 @@ export function SecondaryCategoryWorkspace({
                               ? <Button type="link" icon={<SendOutlined />} onClick={() => void publishPost(post)}>{post.deliveryStatus === 'FAILED' ? '重试发送' : '发布'}</Button>
                               : <Popconfirm
                                   title={post.deliveryStatus === 'FAILED' ? '重试发送？' : '发布到频道？'}
-                                  description={post.assignedChannel
+                                  description={post.assignedChannel && post.channels.some((channel) => channel.id === post.assignedChannel?.id)
                                     ? `将发送到已分配频道“${post.assignedChannel.name}”，成功后不可再次发送。`
-                                    : `将按轮转顺序分配到 1 个启用频道，成功后不可再次发送。`}
+                                    : `将按轮转顺序分配到 1 个未收录且启用的频道，成功后不可再次发送。`}
                                   okText="发布"
                                   cancelText="取消"
                                   onConfirm={() => void publishPost(post)}
