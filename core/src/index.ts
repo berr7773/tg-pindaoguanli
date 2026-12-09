@@ -3,12 +3,28 @@ import { cors } from 'hono/cors';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import type { Database, JobQueue, ObjectStorage, PreparedStatement } from './platform.ts';
+import { assertBotCanDeleteChannelMessages, CleanupError, clearBotWebhook, clearChannelCleanupLogs, createAdBlockRule, deleteAdBlockRule, drainPendingChannelCleanups, getChannelCleanup, handleTelegramWebhook, ownedPostMarker, reconnectChannelCleanup, recordOutboundMessage, setChannelCleanupMode, setCleanupLogRetention, syncBotWebhook, syncParentWebhooks, textWithOwnedMarker, updateAdBlockRule } from './channel-cleanup';
+import { assertPublicUrl, clientSource, fetchCredentialed, fetchPublic, loginLockActive, nextLoginFailures, RestrictedUrlError, topicLooksLikeUrl } from './public-url';
+import { compileTelegramCustomEmoji, prepareTelegramCaption, type TelegramCustomEmoji } from './telegram-emoji';
+
+export { ownedPostMarker };
+
+export interface MediaStoreProbe {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  forcePathStyle: boolean;
+}
 
 export interface Env {
   DB: Database;
   ENVIRONMENT?: string;
   ASSETS?: ObjectStorage;
   DELIVERY_QUEUE?: JobQueue;
+  publicBaseUrl?: string;
+  probeMediaStore?: (settings: MediaStoreProbe) => Promise<void>;
 }
 
 type TenantRole = 'SUPER_ADMIN' | 'OWNER' | 'ADMIN' | 'EDITOR' | 'VIEWER';
@@ -26,9 +42,15 @@ const resourceTable: Record<ResourceType, string> = {
 const resourceSchemas: Record<ResourceType, z.ZodObject<any>> = {
   bots: z.object({ name: z.string().trim().min(1).max(80), username: z.string().trim().max(80).optional().nullable(), token: z.string().trim().max(256).optional().nullable(), status: z.enum(['ACTIVE', 'INACTIVE', 'PENDING', 'ERROR']).optional() }),
   buttons: z.object({ name: z.string().trim().min(1).max(80), label: z.string().trim().min(1).max(80), url: z.string().url().max(500), sortOrder: z.number().int().min(0).max(9999).optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'PENDING', 'ERROR']).optional() }),
-  channels: z.object({ name: z.string().trim().min(1).max(120), username: z.string().trim().max(120).optional().nullable(), chatId: z.string().trim().min(1).max(80), accountKey: z.string().trim().max(120).optional().nullable(), isCollected: z.boolean().optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'PENDING', 'ERROR']).optional() }),
+  channels: z.object({ name: z.string().trim().min(1).max(120), username: z.string().trim().max(120).optional().nullable(), chatId: z.string().trim().min(1).max(80), accountKey: z.string().trim().max(120).optional().nullable(), isCollected: z.boolean().optional(), adCleanupEnabled: z.boolean().optional(), replacePreviousPush: z.boolean().optional(), pushTtlMinutes: z.number().int().min(1).max(1440).nullable().optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'PENDING', 'ERROR']).optional() }),
   'button-templates': z.object({ name: z.string().trim().min(1).max(80), description: z.string().trim().max(240).optional().nullable(), silent: z.boolean().optional(), buttons: z.array(z.object({ label: z.string().trim().min(1).max(80), url: z.string().url().max(500), sortOrder: z.number().int().min(0).max(9999).optional() })).min(1).max(12), status: z.enum(['ACTIVE', 'INACTIVE', 'PENDING', 'ERROR']).optional() }),
 };
+
+const adBlockRuleSchema = z.object({
+  matchType: z.enum(['BUTTON_URL', 'KEYWORD', 'AUTHOR_SIGNATURE', 'FULL_TEXT']),
+  pattern: z.string().trim().min(2).max(300),
+  enabled: z.boolean().optional(),
+});
 
 const channelAdminPermissionsSchema = z.object({
   isAnonymous: z.boolean().default(false),
@@ -121,11 +143,60 @@ async function verifyPassword(password: string, hash: string, salt: string, iter
   } catch { return false; }
 }
 
+async function loginGuardsLocked(env: Env, subjects: string[], nowMs: number) {
+  for (const subject of subjects) {
+    const row = await env.DB.prepare('SELECT locked_until FROM auth_login_guards WHERE subject = ? LIMIT 1').bind(subject).first<{ locked_until: string | null }>();
+    if (loginLockActive(row?.locked_until, nowMs)) return true;
+  }
+  return false;
+}
+
+async function recordLoginFailures(env: Env, subjects: string[], nowMs: number) {
+  let locked = false;
+  for (const subject of subjects) {
+    const row = await env.DB.prepare('SELECT failures, window_started_at, locked_until FROM auth_login_guards WHERE subject = ? LIMIT 1')
+      .bind(subject).first<{ failures: number; window_started_at: string; locked_until: string | null }>();
+    if (loginLockActive(row?.locked_until, nowMs)) {
+      locked = true;
+      continue;
+    }
+    const next = nextLoginFailures(row ? { failures: Number(row.failures), windowStartedAt: row.window_started_at } : null, nowMs);
+    await env.DB.prepare(`INSERT INTO auth_login_guards (subject, failures, window_started_at, locked_until, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (subject) DO UPDATE SET failures = excluded.failures, window_started_at = excluded.window_started_at, locked_until = excluded.locked_until, updated_at = excluded.updated_at`)
+      .bind(subject, next.failures, next.windowStartedAt, next.lockedUntil, new Date(nowMs).toISOString()).run();
+    if (next.lockedUntil) locked = true;
+  }
+  return locked;
+}
+
+async function writeLoginLog(env: Env, username: string, source: string, result: 'SUCCESS' | 'FAILED' | 'LOCKED') {
+  const timestamp = now();
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO auth_login_logs (id, username, source, result, created_at) VALUES (?, ?, ?, ?, ?)').bind(newId('login'), username, source, result, timestamp),
+    env.DB.prepare('DELETE FROM auth_login_logs WHERE created_at < ?').bind(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()),
+  ]);
+}
+
+async function publicUrlError(raw: string, httpsOnly: boolean) {
+  try {
+    await assertPublicUrl(raw, httpsOnly);
+    return null;
+  } catch (error) {
+    return error instanceof RestrictedUrlError ? error.message : '地址不正确';
+  }
+}
+
 const app = new Hono<AppEnv>();
 app.onError((error, c) => c.json({ error: 'internal_error', message: error instanceof Error ? error.message : '服务调用失败' }, 500));
 app.use('*', cors({ origin: '*', allowHeaders: ['Content-Type', 'X-Tenant-Id'], allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'] }));
 app.use('*', async (c, next) => {
-  const assetWorkspace = c.req.path.match(/^\/api\/assets\/([^/]+)\//)?.[1];
+  if (/^\/api(?:\/v1)?\/telegram\/webhook\/[^/]+$/.test(c.req.path)) {
+    await next();
+    return;
+  }
+  const publicAuthPath = /^\/api(?:\/v1)?\/auth\/(?:status|setup|login|logout)$/.test(c.req.path);
+  const assetWorkspace = c.req.path.match(/^\/api\/(?:assets|ad-images)\/([^/]+)\//)?.[1];
   const tenantId = c.req.header('x-tenant-id')?.trim() || (assetWorkspace ? decodeURIComponent(assetWorkspace) : 'default');
   const token = getCookie(c, sessionCookie);
   let userId = ''; let username = ''; let displayName = ''; let workspaceId = '';
@@ -143,7 +214,7 @@ app.use('*', async (c, next) => {
     const platformAdmin = await c.env.DB.prepare("SELECT user_id FROM platform_admins WHERE user_id = ? AND status = 'ACTIVE' LIMIT 1").bind(userId).first();
     c.set('isSuperAdmin', Boolean(platformAdmin));
   }
-  if (c.req.path.startsWith('/api/') && !c.req.path.includes('/auth/')) {
+  if (c.req.path.startsWith('/api/') && !publicAuthPath) {
     if (!userId) return c.json({ error: 'unauthorized', message: '请先使用账号密码登录' }, 401);
     if (c.req.path.includes('/tenants')) return c.json({ error: 'gone', message: '租户接口已停用，请使用用户管理' }, 410);
     if (c.req.path.includes('/users')) { await next(); return; }
@@ -154,9 +225,10 @@ app.use('*', async (c, next) => {
       await next();
       return;
     }
-    if (!workspaceId || tenantId !== workspaceId) return c.json({ error: 'workspace_forbidden', message: '无权访问其他用户的数据' }, 403);
+    if (!workspaceId) return c.json({ error: 'workspace_forbidden', message: '无权访问其他用户的数据' }, 403);
     const workspace = await c.env.DB.prepare("SELECT id FROM tenants WHERE id = ? AND status = 'ACTIVE' LIMIT 1").bind(workspaceId).first();
     if (!workspace) return c.json({ error: 'workspace_not_found', message: '用户数据空间不存在或已停用' }, 404);
+    c.set('tenantId', workspaceId);
     c.set('tenantRole', 'OWNER');
   }
   await next();
@@ -187,11 +259,19 @@ async function getTenantAiSettings(env: Env, tenantId: string) {
   return settings;
 }
 
-async function ensureTenantAiReady(env: Env, tenantId: string) {
+type AiKeyKind = 'TEXT' | 'IMAGE';
+const textKeyReadySql = "kind = 'TEXT' AND text_api_key <> '' AND text_api_url <> '' AND text_model <> '' AND text_protocol <> ''";
+const imageKeyReadySql = "kind = 'IMAGE' AND image_api_key <> '' AND image_api_url <> '' AND image_model <> '' AND image_protocol <> ''";
+
+function aiKeyReadySql(kind: AiKeyKind) {
+  return kind === 'IMAGE' ? imageKeyReadySql : textKeyReadySql;
+}
+
+async function ensureTenantAiReady(env: Env, tenantId: string, kind: AiKeyKind) {
   await getTenantAiSettings(env, tenantId);
-  const key = await env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status = 'ACTIVE' AND text_api_key <> '' AND text_api_url <> '' AND text_model <> '' AND text_protocol <> '' AND image_api_key <> '' AND image_api_url <> '' AND image_model <> '' AND image_protocol <> '' LIMIT 1")
+  const key = await env.DB.prepare(`SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status = 'ACTIVE' AND ${aiKeyReadySql(kind)} LIMIT 1`)
     .bind(tenantId).first<{ id: string }>();
-  if (!key) throw new Error('请先添加并启用 AI API Key');
+  if (!key) throw new Error(kind === 'IMAGE' ? '请先添加并启用图片接口' : '请先添加并启用文本接口');
 }
 
 function maskApiKey(apiKey: string) {
@@ -200,10 +280,34 @@ function maskApiKey(apiKey: string) {
   return `${prefix}****${suffix}`;
 }
 
-async function reserveAiKey(env: Env, tenantId: string): Promise<AiKeyLease | null> {
+function mapStoredAiKey(row: Record<string, unknown>) {
+  const kind: AiKeyKind = String(row.kind) === 'IMAGE' ? 'IMAGE' : 'TEXT';
+  const protocol = kind === 'IMAGE' ? String(row.image_protocol ?? '') : String(row.text_protocol ?? '');
+  const model = kind === 'IMAGE' ? String(row.image_model ?? '') : String(row.text_model ?? '');
+  const apiUrl = kind === 'IMAGE' ? String(row.image_api_url ?? '') : String(row.text_api_url ?? '');
+  const keyHint = kind === 'IMAGE' ? String(row.image_key_hint ?? '') : String(row.text_key_hint ?? '');
+  const maxConcurrency = Number(row.max_concurrency);
+  const runningCount = Number(row.running_count);
+  return {
+    id: String(row.id),
+    kind,
+    protocol,
+    model,
+    apiUrl,
+    keyHint,
+    maxConcurrency,
+    runningCount,
+    availableConcurrency: Math.max(maxConcurrency - runningCount, 0),
+    status: String(row.status),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+async function reserveAiKey(env: Env, tenantId: string, kind: AiKeyKind): Promise<AiKeyLease | null> {
   const candidates = await env.DB.prepare(`SELECT id, max_concurrency, running_count
     FROM ai_api_keys
-    WHERE tenant_id = ? AND status = 'ACTIVE' AND text_api_key <> '' AND text_api_url <> '' AND text_model <> '' AND text_protocol <> '' AND image_api_key <> '' AND image_api_url <> '' AND image_model <> '' AND image_protocol <> '' AND running_count < max_concurrency
+    WHERE tenant_id = ? AND status = 'ACTIVE' AND ${aiKeyReadySql(kind)} AND running_count < max_concurrency
     ORDER BY (running_count * 1.0 / max_concurrency) ASC,
       CASE WHEN last_assigned_at IS NULL THEN 0 ELSE 1 END ASC,
       last_assigned_at ASC, created_at ASC
@@ -225,7 +329,7 @@ async function releaseAiKey(env: Env, tenantId: string, keyId: string) {
 async function loadAiRuntime(env: Env, tenantId: string, keyId: string): Promise<AiRuntime> {
   const [settings, key] = await Promise.all([
     getTenantAiSettings(env, tenantId),
-    env.DB.prepare("SELECT id, text_api_url, text_api_key, text_protocol, text_model, image_api_url, image_api_key, image_protocol, image_model FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' AND text_api_key <> '' AND text_api_url <> '' AND text_model <> '' AND text_protocol <> '' AND image_api_key <> '' AND image_api_url <> '' AND image_model <> '' AND image_protocol <> '' LIMIT 1")
+    env.DB.prepare("SELECT id, text_api_url, text_api_key, text_protocol, text_model, image_api_url, image_api_key, image_protocol, image_model FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
       .bind(keyId, tenantId).first<{ id: string; text_api_url: string; text_api_key: string; text_protocol: TextProtocol; text_model: string; image_api_url: string; image_api_key: string; image_protocol: ImageProtocol; image_model: string }>(),
   ]);
   if (!key) throw new Error('任务使用的 AI API Key 不存在');
@@ -393,7 +497,7 @@ async function aiText(runtime: AiRuntime, user: string, system = telegramSystemP
         ...(disableThinking ? { enable_thinking: false } : {}),
       };
     }
-    const response = await fetch(runtime.text_api_url, {
+    const response = await fetchCredentialed(runtime.text_api_url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -496,7 +600,7 @@ async function submitAliyunImageTask(runtime: AiRuntime, prompt: string, width: 
         input: { prompt },
         parameters: { size: `${width}*${height}`, n: 1 },
       };
-  const response = await fetch(runtime.image_api_url, {
+  const response = await fetchCredentialed(runtime.image_api_url, {
     method: 'POST',
     headers: { authorization: `Bearer ${runtime.image_api_key}`, 'content-type': 'application/json', 'x-dashscope-async': 'enable' },
     body: JSON.stringify(body),
@@ -513,7 +617,7 @@ async function submitAliyunImageTask(runtime: AiRuntime, prompt: string, width: 
 }
 
 async function queryAliyunImageTask(runtime: AiRuntime, taskId: string) {
-  const response = await fetch(aliyunImageTaskUrl(runtime.image_api_url, taskId), {
+  const response = await fetchCredentialed(aliyunImageTaskUrl(runtime.image_api_url, taskId), {
     headers: { authorization: `Bearer ${runtime.image_api_key}` },
     signal: AbortSignal.timeout(30_000),
   });
@@ -547,7 +651,7 @@ function decodeImageDataUrl(value: string): GeneratedImage | null {
 async function downloadGeneratedImage(url: string): Promise<GeneratedImage> {
   const embedded = decodeImageDataUrl(url);
   if (embedded) return embedded;
-  const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+  const response = await fetchPublic(url, { signal: AbortSignal.timeout(60_000) });
   if (!response.ok) throw new Error(`下载生成图片失败（${response.status}）`);
   const contentType = response.headers.get('content-type')?.split(';')[0] || 'image/png';
   return { buffer: await response.arrayBuffer(), contentType: contentType.startsWith('image/') ? contentType : 'image/png' };
@@ -574,7 +678,7 @@ function synchronousImageSize(model: string, imageApiUrl: string, width: number,
 }
 
 async function generateOpenAiImage(runtime: AiRuntime, prompt: string, width: number, height: number): Promise<GeneratedImage> {
-  const response = await fetch(runtime.image_api_url, {
+  const response = await fetchCredentialed(runtime.image_api_url, {
     method: 'POST',
     headers: { authorization: `Bearer ${runtime.image_api_key}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: runtime.image_model, prompt, n: 1, size: synchronousImageSize(runtime.image_model, runtime.image_api_url, width, height) }),
@@ -600,7 +704,7 @@ async function generateOpenAiImage(runtime: AiRuntime, prompt: string, width: nu
 async function generateGeminiImage(runtime: AiRuntime, prompt: string, width: number, height: number): Promise<GeneratedImage> {
   const ratio = width / height;
   const aspectRatio = ratio > 1.2 ? '16:9' : ratio < 0.83 ? '9:16' : '1:1';
-  const response = await fetch(runtime.image_api_url, {
+  const response = await fetchCredentialed(runtime.image_api_url, {
     method: 'POST',
     headers: { 'x-goog-api-key': runtime.image_api_key, 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -725,7 +829,7 @@ async function createThumbnailJobs(env: Env, tenantId: string, categoryId: strin
 }
 
 async function processThumbnailJob(env: Env, tenantId: string, thumbnailId: string): Promise<JobResult> {
-  const lease = await reserveAiKey(env, tenantId);
+  const lease = await reserveAiKey(env, tenantId, 'IMAGE');
   if (!lease) return (await productionRowQueued(env, 'ai_thumbnails', thumbnailId, tenantId)) ? 'busy' : 'done';
   const claimed = await claimQueued(env, 'ai_thumbnails', thumbnailId, tenantId, lease.id);
   if (!claimed) {
@@ -821,7 +925,7 @@ async function processThumbnailPollJob(env: Env, tenantId: string, thumbnailId: 
 }
 
 async function processTitleJob(env: Env, tenantId: string, categoryId: string, titleId: string): Promise<JobResult> {
-  const lease = await reserveAiKey(env, tenantId);
+  const lease = await reserveAiKey(env, tenantId, 'TEXT');
   if (!lease) return (await productionRowQueued(env, 'ai_titles', titleId, tenantId)) ? 'busy' : 'done';
   const claimed = await claimQueued(env, 'ai_titles', titleId, tenantId, lease.id);
   if (!claimed) {
@@ -876,7 +980,7 @@ async function processLegacyTitlesJob(env: Env, tenantId: string, categoryId: st
 }
 
 async function processArticleJob(env: Env, tenantId: string, articleId: string): Promise<JobResult> {
-  const lease = await reserveAiKey(env, tenantId);
+  const lease = await reserveAiKey(env, tenantId, 'TEXT');
   if (!lease) return (await productionRowQueued(env, 'ai_articles', articleId, tenantId)) ? 'busy' : 'done';
   const claimed = await claimQueued(env, 'ai_articles', articleId, tenantId, lease.id);
   if (!claimed) {
@@ -1118,9 +1222,9 @@ async function recoverPendingThumbnailPolls(env: Env) {
 
 async function redispatchQueuedAiJobs(env: Env) {
   const [titles, articles, thumbnails] = await Promise.all([
-    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '' AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '' AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
-    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '' AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id, task.category_id FROM ai_titles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.kind = 'TEXT' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string; category_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_articles task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.kind = 'TEXT' AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> '' AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
+    env.DB.prepare("SELECT task.id, task.tenant_id FROM ai_thumbnails task WHERE task.status = 'QUEUED' AND EXISTS (SELECT 1 FROM ai_api_keys candidate_key WHERE candidate_key.tenant_id = task.tenant_id AND candidate_key.status = 'ACTIVE' AND candidate_key.kind = 'IMAGE' AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> '' AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> '') ORDER BY task.created_at ASC LIMIT 100").all<{ id: string; tenant_id: string }>(),
   ]);
   const jobs: ProductionJob[] = [
     ...(titles.results ?? []).map((row): TitleJob => ({ type: 'title', tenantId: row.tenant_id, categoryId: row.category_id, titleId: row.id })),
@@ -1188,7 +1292,7 @@ function mapResource(type: ResourceType, row: Record<string, unknown>) {
   const base = { id: String(row.id), categoryId: String(row.category_id), name: String(row.name), status: String(row.status), updatedAt: String(row.updated_at) };
   if (type === 'bots') return { ...base, username: row.username ? String(row.username) : null, tokenHint: row.token_hint ? String(row.token_hint) : null };
   if (type === 'buttons') return { ...base, label: String(row.label), url: String(row.url), sortOrder: Number(row.sort_order ?? 0) };
-  if (type === 'channels') return { ...base, username: row.username ? String(row.username) : null, chatId: String(row.chat_id), accountKey: row.account_key ? String(row.account_key) : null, isCollected: Number(row.is_collected ?? 0) === 1 };
+  if (type === 'channels') return { ...base, username: row.username ? String(row.username) : null, chatId: String(row.chat_id), accountKey: row.account_key ? String(row.account_key) : null, isCollected: Number(row.is_collected ?? 0) === 1, adCleanupEnabled: Number(row.ad_cleanup_enabled ?? 0) === 1, replacePreviousPush: Number(row.replace_previous_push ?? 0) === 1, pushTtlMinutes: row.push_ttl_minutes === null || row.push_ttl_minutes === undefined || row.push_ttl_minutes === '' ? null : Number(row.push_ttl_minutes) };
   const buttons = Array.isArray(row.buttons) ? row.buttons : [];
   return { ...base, description: row.description ? String(row.description) : null, silent: Number(row.silent ?? 0) === 1, buttons };
 }
@@ -1268,7 +1372,7 @@ function normalizeTelegramChatReference(value: string) {
 }
 
 async function verifyTelegramBot(token: string) {
-  const response = await fetch(`https://api.telegram.org/bot${token}/getMe`);
+  const response = await telegramFetch(`https://api.telegram.org/bot${token}/getMe`);
   const result = await response.json() as { ok: boolean; result?: { id: number; username?: string; first_name?: string }; description?: string };
   if (!response.ok || !result.ok || !result.result) {
     throw new Error(result.description || 'Bot Token 无效或 Telegram 无法访问');
@@ -1284,10 +1388,10 @@ async function verifyBotChannelAdmin(token: string, chatId: string, username?: s
   const me = await verifyTelegramBot(token);
   const candidates = [...new Set([username ? normalizeTelegramChatReference(username) : '', normalizeTelegramChatReference(chatId)].filter(Boolean))];
   for (const candidate of candidates) {
-    const chatResponse = await fetch(`https://api.telegram.org/bot${token}/getChat?chat_id=${encodeURIComponent(candidate)}`);
+    const chatResponse = await telegramFetch(`https://api.telegram.org/bot${token}/getChat?chat_id=${encodeURIComponent(candidate)}`);
     const chat = await chatResponse.json() as { ok: boolean; result?: { id: number; username?: string }; description?: string };
     if (!chatResponse.ok || !chat.ok || !chat.result) continue;
-    const memberResponse = await fetch(`https://api.telegram.org/bot${token}/getChatMember?chat_id=${chat.result.id}&user_id=${me.id}`);
+    const memberResponse = await telegramFetch(`https://api.telegram.org/bot${token}/getChatMember?chat_id=${chat.result.id}&user_id=${me.id}`);
     const member = await memberResponse.json() as { ok: boolean; result?: { status?: string }; description?: string };
     if (!memberResponse.ok || !member.ok) throw new Error(member.description || '无法读取频道管理员信息');
     if (!['administrator', 'creator'].includes(member.result?.status ?? '')) throw new Error('机器人已找到频道，但不是频道管理员');
@@ -1299,7 +1403,7 @@ async function verifyBotChannelAdmin(token: string, chatId: string, username?: s
 type TelegramChatMember = { status?: string } & Partial<Record<(typeof channelAdminPermissionFields)[number][1], boolean>>;
 
 async function getTelegramChatMember(token: string, chatId: string, userId: number) {
-  const response = await fetch(`https://api.telegram.org/bot${token}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${userId}`);
+  const response = await telegramFetch(`https://api.telegram.org/bot${token}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${userId}`);
   const result = await response.json() as { ok: boolean; result?: TelegramChatMember; description?: string };
   return { response, result };
 }
@@ -1396,18 +1500,21 @@ function fetchErrorDetail(error: unknown) {
   return message || code || fallback;
 }
 
-async function telegramCall(token: string, method: string, body: BodyInit, json = false) {
-  let response: Response;
+async function telegramFetch(url: string, init?: RequestInit) {
   try {
-    response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: 'POST',
-      headers: json ? { 'content-type': 'application/json' } : undefined,
-      body,
-      signal: AbortSignal.timeout(30_000),
-    });
+    return await fetch(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(30_000) });
   } catch (error) {
     throw new Error(`Telegram 网络请求失败：${fetchErrorDetail(error)}`);
   }
+}
+
+async function telegramCall(token: string, method: string, body: BodyInit, json = false) {
+  const response = await telegramFetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    headers: json ? { 'content-type': 'application/json' } : undefined,
+    body,
+    signal: AbortSignal.timeout(30_000),
+  });
   let result: { ok: boolean; description?: string };
   try {
     result = await response.json() as { ok: boolean; description?: string };
@@ -1415,10 +1522,17 @@ async function telegramCall(token: string, method: string, body: BodyInit, json 
     throw new Error(`Telegram 返回内容无法解析（HTTP ${response.status}）`);
   }
   if (!response.ok || !result.ok) throw new Error(result.description || 'Telegram 发送失败');
+  return (result as { result?: { message_id?: number } }).result ?? {};
 }
 
 async function fetchRemoteImage(url: string) {
-  const response = await fetch(url, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(20_000) });
+  let response: Response;
+  try {
+    response = await fetchPublic(url, { method: 'GET', signal: AbortSignal.timeout(20_000) });
+  } catch (error) {
+    if (error instanceof RestrictedUrlError) return null;
+    throw error;
+  }
   if (!response.ok) return null;
   const length = Number(response.headers.get('content-length') ?? 0);
   if (length > 10 * 1024 * 1024) return null;
@@ -1428,41 +1542,93 @@ async function fetchRemoteImage(url: string) {
   return { buffer, contentType: contentType.startsWith('image/') ? contentType : 'image/jpeg' };
 }
 
-async function sendTelegramPost(token: string, chatId: string, text: string, photo: ArrayBuffer | string | null, markup: unknown, silent = false) {
+function telegramEntityField(photo: ArrayBuffer | string | null, entities?: TelegramCustomEmoji[]) {
+  if (!entities?.length) return {};
+  return photo ? { caption_entities: entities } : { entities };
+}
+
+async function sendTelegramPost(token: string, chatId: string, text: string, photo: ArrayBuffer | string | null, markup: unknown, silent = false, photoType = 'image/png', entities?: TelegramCustomEmoji[]) {
   if (typeof photo === 'string' && /^https?:\/\//i.test(photo)) {
     try {
-      await telegramCall(token, 'sendPhoto', JSON.stringify({
+      return sentMessageId(await telegramCall(token, 'sendPhoto', JSON.stringify({
         chat_id: chatId,
         photo,
         caption: text,
         disable_notification: silent || undefined,
         reply_markup: markup,
-      }), true);
-      return;
-    } catch {
+        ...telegramEntityField(photo, entities),
+      }), true));
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Telegram 没有返回消息编号，已中止发送') throw error;
       const fetched = await fetchRemoteImage(photo);
       if (!fetched) throw new Error('图片地址无法下载，请换成可公开访问的 https 图片');
-      await sendTelegramPost(token, chatId, text, fetched.buffer, markup, silent);
-      return;
+      return sendTelegramPost(token, chatId, text, fetched.buffer, markup, silent, photoType, entities);
     }
   }
   if (photo && typeof photo !== 'string') {
     const form = new FormData();
     form.set('chat_id', chatId);
     form.set('caption', text);
-    form.append('photo', new Blob([photo], { type: 'image/png' }), 'cover.png');
+    const extension = photoType === 'image/jpeg' ? 'jpg' : photoType === 'image/webp' ? 'webp' : photoType === 'image/gif' ? 'gif' : 'png';
+    form.append('photo', new Blob([photo], { type: photoType }), `cover.${extension}`);
     if (markup) form.set('reply_markup', JSON.stringify(markup));
+    const captionEntities = telegramEntityField(photo, entities).caption_entities;
+    if (captionEntities) form.set('caption_entities', JSON.stringify(captionEntities));
     if (silent) form.set('disable_notification', 'true');
-    await telegramCall(token, 'sendPhoto', form);
-    return;
+    return sentMessageId(await telegramCall(token, 'sendPhoto', form));
   }
-  await telegramCall(token, 'sendMessage', JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true, disable_notification: silent || undefined, reply_markup: markup }), true);
+  return sentMessageId(await telegramCall(token, 'sendMessage', JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true, disable_notification: silent || undefined, reply_markup: markup, ...telegramEntityField(null, entities) }), true));
+}
+
+function sentMessageId(sent: { message_id?: number }) {
+  if (!sent.message_id) throw new Error('Telegram 没有返回消息编号，已中止发送');
+  return sent.message_id;
+}
+
+async function sendRememberedChannelPost(env: Env, tenantId: string, token: string, chatId: string, text: string, photo: ArrayBuffer | string | null, markup: unknown, silent: boolean, source: 'AD' | 'POST', photoType = 'image/png', entities?: TelegramCustomEmoji[], captionReady = false, deleteAt: string | null = null) {
+  const outgoing = captionReady ? text : textWithOwnedMarker(text, photo ? 1024 : 4096);
+  const messageId = await sendTelegramPost(token, chatId, outgoing, photo, markup, silent, photoType, captionReady ? entities : undefined);
+  try {
+    await recordOutboundMessage(env, tenantId, chatId, messageId, source, deleteAt);
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'outbound_record_failed', chatId, messageId, message: error instanceof Error ? error.message : String(error) }));
+  }
+  return messageId;
+}
+
+async function deleteTelegramMessage(token: string, chatId: string, messageId: number) {
+  try {
+    await telegramCall(token, 'deleteMessage', JSON.stringify({ chat_id: chatId, message_id: messageId }), true);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    return /message to delete not found/i.test(message);
+  }
+}
+
+async function deletePreviousCollectedPush(env: Env, tenantId: string, token: string, chatId: string) {
+  const previous = await env.DB.prepare(`SELECT message_id FROM outbound_channel_messages
+    WHERE tenant_id = ? AND chat_id = ? AND source = 'AD'
+    ORDER BY created_at DESC, message_id DESC LIMIT 1`).bind(tenantId, chatId).first<{ message_id: number | string }>();
+  const messageId = Number(previous?.message_id);
+  if (!Number.isSafeInteger(messageId)) return;
+  const removed = await deleteTelegramMessage(token, chatId, messageId);
+  if (!removed) return;
+  await env.DB.prepare('UPDATE outbound_channel_messages SET delete_at = NULL WHERE tenant_id = ? AND chat_id = ? AND message_id = ?')
+    .bind(tenantId, chatId, messageId).run();
+}
+
+function pushDeleteAt(minutes: number | null | undefined) {
+  const ttl = Number(minutes ?? 0);
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > 1440) return null;
+  return new Date(Date.now() + ttl * 60_000).toISOString();
 }
 
 function adNameFromContent(content: string, name?: string) {
   const trimmed = name?.trim();
   if (trimmed) return trimmed.slice(0, 80);
-  return content.trim().split(/\n/)[0]?.slice(0, 80) || '广告帖';
+  const plain = compileTelegramCustomEmoji(content).text.trim().split(/\n/)[0] ?? '';
+  return plain.slice(0, 80) || '广告帖';
 }
 
 function parseAdButtons(raw: unknown): Array<{ label: string; url: string }> {
@@ -1493,32 +1659,145 @@ function mapAdPost(row: Record<string, unknown>) {
   };
 }
 
+const adImageName = /^adimg_[a-z0-9]+\.(jpg|png|webp|gif)$/i;
+const adImageLimit = 10 * 1024 * 1024;
+
+function adImagePath(imageUrl: string) {
+  const trimmed = imageUrl.trim();
+  if (trimmed.startsWith('/')) return trimmed.split(/[?#]/)[0] ?? '';
+  try {
+    return new URL(trimmed).pathname;
+  } catch {
+    return '';
+  }
+}
+
+function adImageObjectKey(imageUrl: string, tenantId: string) {
+  const match = adImagePath(imageUrl).match(/^(?:\/api)?(?:\/[^/]+)*\/(?:ads|ad-images)\/([^/]+)\/(adimg_[a-z0-9]+)\.(jpg|png|webp|gif)$/i);
+  if (!match) return null;
+  let owner = match[1] ?? '';
+  try {
+    owner = decodeURIComponent(owner);
+  } catch {
+    return null;
+  }
+  if (owner !== tenantId) return null;
+  return `ads/${tenantId}/${match[2]}.${match[3]!.toLowerCase()}`;
+}
+
+function looksLikeStoredAdImage(imageUrl: string) {
+  return /\/(?:ads|ad-images)\/[^/]+\/adimg_[a-z0-9]+\.(jpg|png|webp|gif)$/i.test(adImagePath(imageUrl));
+}
+
+function sniffAdImage(bytes: Uint8Array) {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return { ext: 'jpg', contentType: 'image/jpeg' };
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return { ext: 'png', contentType: 'image/png' };
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return { ext: 'gif', contentType: 'image/gif' };
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return { ext: 'webp', contentType: 'image/webp' };
+  return null;
+}
+
+function adImageContentType(filename: string) {
+  const ext = filename.split('.').pop()?.toLowerCase();
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  return 'image/png';
+}
+
+async function mediaLibraryPublicBase(db: Database) {
+  try {
+    const row = await db.prepare("SELECT enabled, public_base_url FROM app_media_settings WHERE id = 'default' LIMIT 1").first<{ enabled: number | string; public_base_url: string }>();
+    if (!row || Number(row.enabled) !== 1) return '';
+    return String(row.public_base_url ?? '').trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function storedAdImageUrl(env: Env, tenantId: string, filename: string, publicBase: string) {
+  if (publicBase) return `${publicBase}/ads/${tenantId}/${filename}`;
+  const path = `/api/ad-images/${encodeURIComponent(tenantId)}/${filename}`;
+  return env.publicBaseUrl ? `${env.publicBaseUrl.replace(/\/+$/, '')}${path}` : path;
+}
+
+async function assertAdImageUrl(env: Env, tenantId: string, imageUrl: string) {
+  if (adImageObjectKey(imageUrl, tenantId)) return null;
+  if (looksLikeStoredAdImage(imageUrl)) return '图片不属于当前用户的图库';
+  return publicUrlError(imageUrl, false);
+}
+
+async function readStoredAdImage(env: Env, tenantId: string, imageUrl: string) {
+  const key = adImageObjectKey(imageUrl, tenantId);
+  if (!key) return null;
+  if (!env.ASSETS) return 'missing' as const;
+  const object = await env.ASSETS.get(key);
+  if (!object) return 'missing' as const;
+  return { buffer: await object.arrayBuffer(), contentType: object.httpMetadata?.contentType || adImageContentType(key) };
+}
+
+async function deleteStoredAdImage(env: Env, tenantId: string, imageUrl: string) {
+  const key = adImageObjectKey(imageUrl, tenantId);
+  if (!key || !env.ASSETS) return;
+  await env.ASSETS.delete(key);
+}
+
+const adImageUrlSchema = z.string().trim().max(1000).refine((value) => {
+  if (value.startsWith('/api/ad-images/') && adImageName.test(value.split('/').pop() ?? '')) return true;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}, '请上传图片，或填写可访问的图片 URL');
+
 const adPostSchema = z.object({
   name: z.string().trim().max(80).optional(),
   content: z.string().trim().min(1).max(4096),
-  imageUrl: z.string().trim().url().max(1000),
+  imageUrl: adImageUrlSchema,
   buttons: z.array(z.object({ label: z.string().trim().min(1).max(80), url: z.string().url().max(500) })).max(12).optional(),
   status: z.enum(['ACTIVE', 'INACTIVE']).optional(),
 });
 
+async function collectedAdTargets(db: Database, tenantId: string, primaryId: string) {
+  return db.prepare(`SELECT channels.id, channels.name, channels.username, channels.chat_id, channels.replace_previous_push, channels.push_ttl_minutes
+    FROM channels
+    INNER JOIN categories child ON child.id = channels.category_id AND child.tenant_id = channels.tenant_id
+    WHERE channels.tenant_id = ? AND child.parent_id = ? AND channels.is_collected = 1 AND channels.status = 'ACTIVE'
+    ORDER BY child.created_at ASC, channels.updated_at DESC`).bind(tenantId, primaryId).all<{ id: string; name: string; username: string | null; chat_id: string; replace_previous_push: number | null; push_ttl_minutes: number | null }>();
+}
+
 async function publishAdPost(env: Env, tenantId: string, categoryId: string, adId: string): Promise<PublishAttempt> {
   const empty: PublishAttempt = { ok: false, sent: [], failed: [], truncated: false, publishedAt: null };
   const boundary = await getCategoryBoundary(env.DB, categoryId, tenantId);
-  if (!boundary?.parent_id) return { ...empty, error: '广告发布只属于二级分类' };
+  if (!boundary) return { ...empty, error: '分类不存在或无权访问' };
+  if (boundary.parent_id) return { ...empty, error: '广告发布属于一级分类' };
   const ad = await env.DB.prepare('SELECT * FROM ad_posts WHERE id = ? AND category_id = ? AND tenant_id = ? LIMIT 1').bind(adId, categoryId, tenantId).first<Record<string, unknown>>();
   if (!ad) return { ...empty, error: '广告帖不存在或无权访问' };
-  const bot = await env.DB.prepare("SELECT token_ciphertext FROM bots WHERE category_id = ? AND tenant_id = ? AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' ORDER BY status = 'ACTIVE' DESC, updated_at DESC LIMIT 1").bind(boundary.parent_id, tenantId).first<{ token_ciphertext: string }>();
+  const bot = await env.DB.prepare("SELECT token_ciphertext FROM bots WHERE category_id = ? AND tenant_id = ? AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' ORDER BY status = 'ACTIVE' DESC, updated_at DESC LIMIT 1").bind(categoryId, tenantId).first<{ token_ciphertext: string }>();
   if (!bot) return { ...empty, error: '请先在一级分类添加带有效 Token 的机器人' };
-  const channels = await env.DB.prepare("SELECT name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 1 AND status = 'ACTIVE' ORDER BY updated_at DESC").bind(categoryId, tenantId).all<{ name: string; chat_id: string }>();
+  const channels = await collectedAdTargets(env.DB, tenantId, categoryId);
   const targets = channels.results ?? [];
   if (!targets.length) return { ...empty, error: '还没有已收录且启用的频道，无法发布' };
   const markup = telegramReplyMarkup(parseAdButtons(ad.buttons));
-  const clipped = clipTelegramText(String(ad.content), 1024);
+  const clipped = prepareTelegramCaption(String(ad.content), 1024, ownedPostMarker);
+  const imageUrl = String(ad.image_url);
+  let stored: Awaited<ReturnType<typeof readStoredAdImage>>;
+  try {
+    stored = await readStoredAdImage(env, tenantId, imageUrl);
+  } catch {
+    return { ...empty, error: '读取图库图片失败' };
+  }
+  if (stored === 'missing') return { ...empty, error: '图库中的广告图片不存在' };
+  const photo = stored ? stored.buffer : imageUrl;
+  const photoType = stored?.contentType ?? 'image/jpeg';
   const sent: Array<{ name: string; chatId: string }> = [];
   const failedList: Array<{ name: string; chatId: string; message: string }> = [];
   for (const row of targets) {
     try {
-      await sendTelegramPost(bot.token_ciphertext, row.chat_id, clipped.text, String(ad.image_url), markup, false);
+      if (Number(row.replace_previous_push) === 1) await deletePreviousCollectedPush(env, tenantId, bot.token_ciphertext, row.chat_id);
+      await sendRememberedChannelPost(env, tenantId, bot.token_ciphertext, row.chat_id, clipped.text, photo, markup, false, 'AD', photoType, clipped.entities, true, pushDeleteAt(row.push_ttl_minutes));
       sent.push({ name: row.name, chatId: row.chat_id });
     } catch (error) {
       failedList.push({ name: row.name, chatId: row.chat_id, message: error instanceof Error ? error.message : '发送失败' });
@@ -1536,7 +1815,7 @@ async function publishAdPost(env: Env, tenantId: string, categoryId: string, adI
 }
 
 async function drainDueAdPublishes(env: Env) {
-  const categories = await env.DB.prepare("SELECT id, tenant_id, ad_interval_hours, ad_last_published_at, ad_rotation_created_at, ad_rotation_id FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND ad_pool_enabled = 1 AND ad_interval_hours > 0").all<{ id: string; tenant_id: string; ad_interval_hours: number; ad_last_published_at: string | null; ad_rotation_created_at: string | null; ad_rotation_id: string | null }>();
+  const categories = await env.DB.prepare("SELECT id, tenant_id, ad_interval_hours, ad_last_published_at, ad_rotation_created_at, ad_rotation_id FROM categories WHERE parent_id IS NULL AND status = 'RUNNING' AND ad_pool_enabled = 1 AND ad_interval_hours > 0").all<{ id: string; tenant_id: string; ad_interval_hours: number; ad_last_published_at: string | null; ad_rotation_created_at: string | null; ad_rotation_id: string | null }>();
   for (const category of categories.results ?? []) {
     const intervalHours = Number(category.ad_interval_hours ?? 0);
     if (intervalHours <= 0) continue;
@@ -1554,6 +1833,31 @@ async function drainDueAdPublishes(env: Env) {
       await env.DB.prepare('UPDATE categories SET ad_last_published_at = ?, ad_rotation_created_at = ?, ad_rotation_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ?').bind(result.publishedAt, ad.created_at, ad.id, now(), category.id, category.tenant_id).run();
     }
     await writeGenerationLog(env.DB, category.tenant_id, category.id, 'ARTICLE', result.ok ? 'SUCCESS' : 'FAILED', ad.name, result.ok ? '广告池自动推送成功' : `广告池自动推送失败：${result.error ?? '未知错误'}`).catch(() => undefined);
+  }
+}
+
+async function drainDuePushDeletions(env: Env) {
+  const due = await env.DB.prepare(`SELECT messages.tenant_id, messages.chat_id, messages.message_id, bots.token_ciphertext
+    FROM outbound_channel_messages messages
+    INNER JOIN channels ON channels.tenant_id = messages.tenant_id AND channels.chat_id = messages.chat_id
+    INNER JOIN categories child ON child.id = channels.category_id AND child.tenant_id = channels.tenant_id
+    INNER JOIN bots ON bots.id = (
+      SELECT id FROM bots
+      WHERE category_id = child.parent_id AND tenant_id = messages.tenant_id
+        AND status = 'ACTIVE' AND token_ciphertext IS NOT NULL AND token_ciphertext <> ''
+      ORDER BY updated_at DESC
+      LIMIT 1
+    )
+    WHERE messages.source = 'AD' AND messages.delete_at IS NOT NULL AND messages.delete_at <= ?
+    ORDER BY messages.delete_at ASC
+    LIMIT 50`).bind(now()).all<{ tenant_id: string; chat_id: string; message_id: number | string; token_ciphertext: string }>();
+  for (const row of due.results ?? []) {
+    const messageId = Number(row.message_id);
+    if (!Number.isSafeInteger(messageId)) continue;
+    const removed = await deleteTelegramMessage(row.token_ciphertext, row.chat_id, messageId);
+    if (!removed) continue;
+    await env.DB.prepare('UPDATE outbound_channel_messages SET delete_at = NULL WHERE tenant_id = ? AND chat_id = ? AND message_id = ?')
+      .bind(row.tenant_id, row.chat_id, messageId).run();
   }
 }
 
@@ -1639,7 +1943,7 @@ async function publishCompletedArticle(env: Env, tenantId: string, categoryId: s
       .bind(target.id, categoryId, tenantId).first();
     if (!eligible) throw new Error('目标频道已收录或已停用，请刷新后重新分配');
     try {
-      await sendTelegramPost(bot.token_ciphertext, target.chatId, clipped.text, photo, markup, silent);
+      await sendRememberedChannelPost(env, tenantId, bot.token_ciphertext, target.chatId, clipped.text, photo, markup, silent, 'POST');
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : '发送失败');
     }
@@ -1745,6 +2049,137 @@ async function canManageTenant(db: Database, tenantId: string, userId: string, i
   return Boolean(member && ['OWNER', 'ADMIN'].includes(member.role));
 }
 
+type MediaSettingsRow = {
+  enabled: number | string;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  access_key_id: string;
+  access_key_hint: string;
+  secret_access_key: string;
+  secret_hint: string;
+  public_base_url: string;
+  force_path_style: number | string;
+  updated_at: string;
+};
+
+const mediaSettingsSchema = z.object({
+  enabled: z.boolean(),
+  endpoint: z.string().trim().min(1).max(500),
+  region: z.string().trim().min(1).max(40).regex(/^[A-Za-z0-9-]+$/, '区域格式不正确').default('auto'),
+  bucket: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/, '存储桶名称需为 3 到 63 位小写字母、数字或连字符'),
+  accessKeyId: z.string().trim().max(200).default(''),
+  secretAccessKey: z.string().trim().max(200).default(''),
+  publicBaseUrl: z.string().trim().max(500).default(''),
+  forcePathStyle: z.boolean().default(false),
+});
+
+const mediaSettingsSelect = `SELECT enabled, endpoint, region, bucket, access_key_id, access_key_hint, secret_access_key, secret_hint, public_base_url, force_path_style, updated_at FROM app_media_settings WHERE id = 'default' LIMIT 1`;
+
+function mediaIssue(error: z.ZodError) {
+  const message = error.issues[0]?.message ?? '';
+  if (!message || /invalid|expected|required/i.test(message)) return '图库配置格式不正确';
+  return message;
+}
+
+function normalizeMediaEndpoint(value: string) {
+  const trimmed = value.trim().replace(/\/+$/, '');
+  if (/^[a-f0-9]{32}$/i.test(trimmed)) return `https://${trimmed.toLowerCase()}.r2.cloudflarestorage.com`;
+  return trimmed;
+}
+
+function isCloudflareR2Endpoint(url: URL) {
+  return url.protocol === 'https:' && /^[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/i.test(url.hostname) && url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password;
+}
+
+async function checkedMediaEndpoint(value: string): Promise<{ endpoint: string } | { error: string }> {
+  let url: URL;
+  try {
+    url = new URL(normalizeMediaEndpoint(value));
+  } catch {
+    return { error: 'R2 接口地址不正确' };
+  }
+  if (url.username || url.password) return { error: 'R2 接口地址不能包含账号信息' };
+  if (url.protocol !== 'https:') return { error: 'R2 接口地址必须使用 https' };
+  if (url.pathname !== '/' || url.search || url.hash) return { error: 'R2 接口地址不能包含路径' };
+  if (isCloudflareR2Endpoint(url)) return { endpoint: url.origin };
+  const error = await publicUrlError(url.origin, true);
+  if (error) return { error };
+  return { endpoint: url.origin };
+}
+
+function usableCredential(value: string) {
+  return value.length >= 16 && value.length <= 200 && /^[A-Za-z0-9+/=_-]+$/.test(value);
+}
+
+function presentMediaSettings(row: MediaSettingsRow | null) {
+  if (!row) {
+    return {
+      configured: false,
+      enabled: false,
+      endpoint: '',
+      region: 'auto',
+      bucket: '',
+      accessKeyHint: '',
+      secretHint: '',
+      publicBaseUrl: '',
+      forcePathStyle: false,
+      updatedAt: null as string | null,
+    };
+  }
+  return {
+    configured: true,
+    enabled: Number(row.enabled) === 1,
+    endpoint: row.endpoint,
+    region: row.region || 'auto',
+    bucket: row.bucket,
+    accessKeyHint: row.access_key_hint,
+    secretHint: row.secret_hint,
+    publicBaseUrl: row.public_base_url,
+    forcePathStyle: Number(row.force_path_style) === 1,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function resolveMediaSettings(db: Database, input: z.infer<typeof mediaSettingsSchema>) {
+  const current = await db.prepare(mediaSettingsSelect).first<MediaSettingsRow>();
+  const endpoint = await checkedMediaEndpoint(input.endpoint);
+  if ('error' in endpoint) return { error: endpoint.error };
+  const publicBaseUrl = input.publicBaseUrl.replace(/\/+$/, '');
+  if (publicBaseUrl) {
+    const error = await publicUrlError(publicBaseUrl, true);
+    if (error) return { error };
+  }
+  const accessKeyId = input.accessKeyId || current?.access_key_id || '';
+  const secretAccessKey = input.secretAccessKey || current?.secret_access_key || '';
+  if (!usableCredential(accessKeyId) || !usableCredential(secretAccessKey)) return { error: '请填写 Access Key 和 Secret' };
+  return {
+    value: {
+      enabled: input.enabled,
+      endpoint: endpoint.endpoint,
+      region: input.region,
+      bucket: input.bucket,
+      accessKeyId,
+      accessKeyHint: input.accessKeyId ? maskApiKey(accessKeyId) : (current?.access_key_hint || maskApiKey(accessKeyId)),
+      secretAccessKey,
+      secretHint: input.secretAccessKey ? maskApiKey(secretAccessKey) : (current?.secret_hint || maskApiKey(secretAccessKey)),
+      publicBaseUrl,
+      forcePathStyle: input.forcePathStyle,
+    },
+  };
+}
+
+function mediaProbeInput(value: { endpoint: string; region: string; bucket: string; accessKeyId: string; secretAccessKey: string; forcePathStyle: boolean }): MediaStoreProbe {
+  return {
+    endpoint: value.endpoint,
+    region: value.region,
+    bucket: value.bucket,
+    accessKeyId: value.accessKeyId,
+    secretAccessKey: value.secretAccessKey,
+    forcePathStyle: value.forcePathStyle,
+  };
+}
+
 function registerApi(prefix: string) {
   app.get(`${prefix}/auth/status`, async (c) => {
     const account = await c.env.DB.prepare("SELECT id FROM user_accounts WHERE status = 'ACTIVE' LIMIT 1").first();
@@ -1769,12 +2204,29 @@ function registerApi(prefix: string) {
   app.post(`${prefix}/auth/login`, async (c) => {
     const parsed = credentialsSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_credentials', message: '账号或密码错误' }, 401);
+    const source = clientSource(c.req.header('x-forwarded-for'), c.req.header('x-real-ip'));
+    const subjects = [`user:${parsed.data.username}`, ...(source === 'local' ? [] : [`ip:${source}`])];
+    const nowMs = Date.now();
+    if (await loginGuardsLocked(c.env, subjects, nowMs)) {
+      await writeLoginLog(c.env, parsed.data.username, source, 'LOCKED');
+      return c.json({ error: 'login_locked', message: '尝试次数过多，请 15 分钟后再试' }, 429);
+    }
     const account = await c.env.DB.prepare(`SELECT id, username, display_name, password_hash, password_salt, password_iterations FROM user_accounts WHERE username = ? AND status = 'ACTIVE' LIMIT 1`).bind(parsed.data.username).first<{ id: string; username: string; display_name: string; password_hash: string; password_salt: string; password_iterations: number }>();
-    if (!account || !(await verifyPassword(parsed.data.password, account.password_hash, account.password_salt, account.password_iterations))) return c.json({ error: 'invalid_credentials', message: '账号或密码错误' }, 401);
+    if (!account || !(await verifyPassword(parsed.data.password, account.password_hash, account.password_salt, account.password_iterations))) {
+      const locked = await recordLoginFailures(c.env, subjects, nowMs);
+      await writeLoginLog(c.env, parsed.data.username, source, locked ? 'LOCKED' : 'FAILED');
+      return locked
+        ? c.json({ error: 'login_locked', message: '尝试次数过多，请 15 分钟后再试' }, 429)
+        : c.json({ error: 'invalid_credentials', message: '账号或密码错误' }, 401);
+    }
     const token = randomToken(); const tokenHash = await sha256(token); const timestamp = now(); const expiresAt = new Date(Date.now() + sessionMaxAge * 1000).toISOString();
+    const guardDeletes = subjects.map((subject) => c.env.DB.prepare('DELETE FROM auth_login_guards WHERE subject = ?').bind(subject));
     await c.env.DB.batch([
-      c.env.DB.prepare('DELETE FROM auth_sessions WHERE user_id = ? AND expires_at <= ?').bind(account.id, timestamp),
+      c.env.DB.prepare('DELETE FROM auth_sessions WHERE user_id = ?').bind(account.id),
       c.env.DB.prepare('INSERT INTO auth_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').bind(tokenHash, account.id, expiresAt, timestamp),
+      ...guardDeletes,
+      c.env.DB.prepare('INSERT INTO auth_login_logs (id, username, source, result, created_at) VALUES (?, ?, ?, ?, ?)').bind(newId('login'), parsed.data.username, source, 'SUCCESS', timestamp),
+      c.env.DB.prepare('DELETE FROM auth_login_logs WHERE created_at < ?').bind(new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString()),
     ]);
     setCookie(c, sessionCookie, token, { httpOnly: true, secure: c.env.ENVIRONMENT === 'production', sameSite: 'Lax', path: '/', maxAge: sessionMaxAge });
     return c.json({ data: { loggedIn: true } });
@@ -1807,7 +2259,7 @@ function registerApi(prefix: string) {
     const [settings, keys, counts] = await Promise.all([
       c.env.DB.prepare('SELECT thumbnail_width, thumbnail_height, updated_at FROM tenant_ai_settings WHERE tenant_id = ? LIMIT 1')
         .bind(tenantId).first<Record<string, unknown>>(),
-      c.env.DB.prepare("SELECT id, text_protocol, text_model, text_api_url, text_key_hint, image_protocol, image_model, image_api_url, image_key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' ORDER BY created_at ASC")
+      c.env.DB.prepare("SELECT id, kind, text_protocol, text_model, text_api_url, text_key_hint, image_protocol, image_model, image_api_url, image_key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' ORDER BY created_at ASC")
         .bind(tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare(`SELECT
         (SELECT COUNT(*) FROM ai_titles WHERE tenant_id = ? AND status = 'QUEUED') +
@@ -1818,28 +2270,16 @@ function registerApi(prefix: string) {
         (SELECT COUNT(*) FROM ai_thumbnails WHERE tenant_id = ? AND status = 'RUNNING') AS running_count`)
         .bind(tenantId, tenantId, tenantId, tenantId, tenantId, tenantId).first<{ queued_count: number; running_count: number }>(),
     ]);
-    const mappedKeys = (keys.results ?? []).map((row) => ({
-      id: String(row.id),
-      textProtocol: String(row.text_protocol),
-      textModel: String(row.text_model),
-      textApiUrl: String(row.text_api_url),
-      textKeyHint: String(row.text_key_hint),
-      imageProtocol: String(row.image_protocol),
-      imageModel: String(row.image_model),
-      imageApiUrl: String(row.image_api_url),
-      imageKeyHint: String(row.image_key_hint),
-      maxConcurrency: Number(row.max_concurrency),
-      runningCount: Number(row.running_count),
-      availableConcurrency: Math.max(Number(row.max_concurrency) - Number(row.running_count), 0),
-      status: String(row.status),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    }));
+    const mappedKeys = (keys.results ?? []).map(mapStoredAiKey);
     const activeKeys = mappedKeys.filter((key) => key.status === 'ACTIVE');
+    const activeTextKeys = activeKeys.filter((key) => key.kind === 'TEXT');
+    const activeImageKeys = activeKeys.filter((key) => key.kind === 'IMAGE');
     return c.json({ data: {
       thumbnailWidth: settings ? Number(settings.thumbnail_width) : 1200,
       thumbnailHeight: settings ? Number(settings.thumbnail_height) : 675,
       hasApiKey: activeKeys.length > 0,
+      hasTextKey: activeTextKeys.length > 0,
+      hasImageKey: activeImageKeys.length > 0,
       updatedAt: settings?.updated_at ? String(settings.updated_at) : undefined,
       keys: mappedKeys,
       summary: {
@@ -1864,54 +2304,83 @@ function registerApi(prefix: string) {
     return c.json({ data: { saved: true } });
   });
 
+  const aiKeyCreateSchema = z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('TEXT'), protocol: z.enum(['OPENAI_CHAT', 'ANTHROPIC_MESSAGES', 'GOOGLE_GEMINI']), model: z.string().trim().min(1).max(150), apiUrl: z.string().url().startsWith('https://').max(500), apiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }),
+    z.object({ kind: z.literal('IMAGE'), protocol: z.enum(['OPENAI_IMAGES', 'GOOGLE_GEMINI', 'ALIYUN_DASHSCOPE']), model: z.string().trim().min(1).max(150), apiUrl: z.string().url().startsWith('https://').max(500), apiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }),
+  ]);
+
   app.post(`${prefix}/ai-keys`, async (c) => {
     if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
-    const parsed = z.object({ textProtocol: z.enum(['OPENAI_CHAT', 'ANTHROPIC_MESSAGES', 'GOOGLE_GEMINI']), textModel: z.string().trim().min(1).max(150), textApiUrl: z.string().url().startsWith('https://').max(500), textApiKey: z.string().trim().min(10).max(500), imageProtocol: z.enum(['OPENAI_IMAGES', 'GOOGLE_GEMINI', 'ALIYUN_DASHSCOPE']), imageModel: z.string().trim().min(1).max(150), imageApiUrl: z.string().url().startsWith('https://').max(500), imageApiKey: z.string().trim().min(10).max(500), maxConcurrency: z.number().int().min(1).max(100), status: z.enum(['ACTIVE', 'INACTIVE']).optional().default('ACTIVE') }).safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: 'invalid_request', message: '文本和图片的完整接口地址、API Key 或并发数格式不正确' }, 400);
+    const parsed = aiKeyCreateSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '接口协议、完整地址、API Key 或并发数格式不正确' }, 400);
+    const urlError = await publicUrlError(parsed.data.apiUrl, true);
+    if (urlError) return c.json({ error: 'invalid_request', message: urlError }, 400);
     const tenantId = c.get('tenantId');
     const count = await c.env.DB.prepare("SELECT COUNT(*) AS total FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED'").bind(tenantId).first<{ total: number }>();
     if (Number(count?.total ?? 0) >= 100) return c.json({ error: 'key_limit', message: '每个租户最多添加 100 个 API Key' }, 409);
-    const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' AND (text_api_key = ? OR image_api_key = ?) LIMIT 1").bind(tenantId, parsed.data.textApiKey, parsed.data.imageApiKey).first();
+    const { kind, protocol, model, apiUrl, apiKey, maxConcurrency, status } = parsed.data;
+    const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND status <> 'DELETED' AND kind = ? AND ((kind = 'TEXT' AND text_api_key = ?) OR (kind = 'IMAGE' AND image_api_key = ?)) LIMIT 1")
+      .bind(tenantId, kind, apiKey, apiKey).first();
     if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
-    const id = newId('aikey'); const timestamp = now();
-    const textKeyHint = maskApiKey(parsed.data.textApiKey); const imageKeyHint = maskApiKey(parsed.data.imageApiKey);
-    await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, base_url, text_base_url, image_base_url, api_key, key_hint, text_protocol, text_model, text_api_url, text_api_key, text_key_hint, image_protocol, image_model, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)")
-      .bind(id, tenantId, parsed.data.textApiUrl, parsed.data.textApiUrl, parsed.data.imageApiUrl, parsed.data.textApiKey, textKeyHint, parsed.data.textProtocol, parsed.data.textModel, parsed.data.textApiUrl, parsed.data.textApiKey, textKeyHint, parsed.data.imageProtocol, parsed.data.imageModel, parsed.data.imageApiUrl, parsed.data.imageApiKey, imageKeyHint, parsed.data.maxConcurrency, parsed.data.status, timestamp, timestamp).run();
-    return c.json({ data: { id, textProtocol: parsed.data.textProtocol, textModel: parsed.data.textModel, textApiUrl: parsed.data.textApiUrl, textKeyHint, imageProtocol: parsed.data.imageProtocol, imageModel: parsed.data.imageModel, imageApiUrl: parsed.data.imageApiUrl, imageKeyHint, maxConcurrency: parsed.data.maxConcurrency, runningCount: 0, availableConcurrency: parsed.data.maxConcurrency, status: parsed.data.status, createdAt: timestamp, updatedAt: timestamp } }, 201);
+    const id = newId('aikey'); const timestamp = now(); const keyHint = maskApiKey(apiKey);
+    if (kind === 'TEXT') {
+      await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, base_url, text_base_url, image_base_url, api_key, key_hint, text_protocol, text_model, text_api_url, text_api_key, text_key_hint, image_protocol, image_model, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at, updated_at, kind) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 'ALIYUN_DASHSCOPE', '', '', '', '', ?, 0, ?, ?, ?, 'TEXT')")
+        .bind(id, tenantId, apiUrl, apiUrl, apiKey, keyHint, protocol, model, apiUrl, apiKey, keyHint, maxConcurrency, status, timestamp, timestamp).run();
+    } else {
+      await c.env.DB.prepare("INSERT INTO ai_api_keys (id, tenant_id, base_url, text_base_url, image_base_url, api_key, key_hint, text_protocol, text_model, text_api_url, text_api_key, text_key_hint, image_protocol, image_model, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at, updated_at, kind) VALUES (?, ?, '', ?, ?, ?, ?, 'OPENAI_CHAT', '', '', '', '', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'IMAGE')")
+        .bind(id, tenantId, apiUrl, apiUrl, apiKey, keyHint, protocol, model, apiUrl, apiKey, keyHint, maxConcurrency, status, timestamp, timestamp).run();
+    }
+    return c.json({ data: { id, kind, protocol, model, apiUrl, keyHint, maxConcurrency, runningCount: 0, availableConcurrency: maxConcurrency, status, createdAt: timestamp, updatedAt: timestamp } }, 201);
   });
 
   app.patch(`${prefix}/ai-keys/:keyId`, async (c) => {
     if (!['SUPER_ADMIN', 'OWNER', 'ADMIN'].includes(c.get('tenantRole') ?? '')) return c.json({ error: 'forbidden', message: '无权管理当前租户的 API Key' }, 403);
-    const parsed = z.object({ textProtocol: z.enum(['OPENAI_CHAT', 'ANTHROPIC_MESSAGES', 'GOOGLE_GEMINI']).optional(), textModel: z.string().trim().min(1).max(150).optional(), textApiUrl: z.string().url().startsWith('https://').max(500).optional(), textApiKey: z.string().trim().min(10).max(500).optional(), imageProtocol: z.enum(['OPENAI_IMAGES', 'GOOGLE_GEMINI', 'ALIYUN_DASHSCOPE']).optional(), imageModel: z.string().trim().min(1).max(150).optional(), imageApiUrl: z.string().url().startsWith('https://').max(500).optional(), imageApiKey: z.string().trim().min(10).max(500).optional(), maxConcurrency: z.number().int().min(1).max(100).optional(), status: z.enum(['ACTIVE', 'INACTIVE']).optional() }).refine((input) => Object.keys(input).length > 0).safeParse(await c.req.json().catch(() => null));
+    const parsed = z.object({ protocol: z.string().trim().min(1).max(40).optional(), model: z.string().trim().min(1).max(150).optional(), apiUrl: z.string().url().startsWith('https://').max(500).optional(), apiKey: z.string().trim().min(10).max(500).optional(), maxConcurrency: z.number().int().min(1).max(100).optional(), status: z.enum(['ACTIVE', 'INACTIVE']).optional() }).refine((input) => Object.keys(input).length > 0).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: 'API Key 更新内容不正确' }, 400);
+    if (parsed.data.apiUrl) {
+      const urlError = await publicUrlError(parsed.data.apiUrl, true);
+      if (urlError) return c.json({ error: 'invalid_request', message: urlError }, 400);
+    }
     const tenantId = c.get('tenantId'); const keyId = c.req.param('keyId');
-    const current = await c.env.DB.prepare("SELECT id, text_protocol, text_model, text_api_url, text_api_key, text_key_hint, image_protocol, image_model, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
+    const current = await c.env.DB.prepare("SELECT id, kind, text_protocol, text_model, text_api_url, text_api_key, text_key_hint, image_protocol, image_model, image_api_url, image_api_key, image_key_hint, max_concurrency, running_count, status, created_at, updated_at FROM ai_api_keys WHERE id = ? AND tenant_id = ? AND status <> 'DELETED' LIMIT 1")
       .bind(keyId, tenantId).first<Record<string, unknown>>();
     if (!current) return c.json({ error: 'not_found', message: 'API Key 不存在' }, 404);
-    if ((parsed.data.textApiKey || parsed.data.imageApiKey || parsed.data.textApiUrl || parsed.data.imageApiUrl || parsed.data.textModel || parsed.data.imageModel || parsed.data.textProtocol || parsed.data.imageProtocol) && Number(current.running_count) > 0) return c.json({ error: 'key_in_use', message: '该配置仍有运行中的任务，暂时不能更换协议、模型、密钥或接口地址' }, 409);
+    const kind: AiKeyKind = String(current.kind) === 'IMAGE' ? 'IMAGE' : 'TEXT';
+    const allowedProtocols = kind === 'IMAGE' ? ['OPENAI_IMAGES', 'GOOGLE_GEMINI', 'ALIYUN_DASHSCOPE'] : ['OPENAI_CHAT', 'ANTHROPIC_MESSAGES', 'GOOGLE_GEMINI'];
+    if (parsed.data.protocol && !allowedProtocols.includes(parsed.data.protocol)) return c.json({ error: 'invalid_request', message: '接口协议与当前接口类型不匹配' }, 400);
+    if ((parsed.data.apiKey || parsed.data.apiUrl || parsed.data.model || parsed.data.protocol) && Number(current.running_count) > 0) return c.json({ error: 'key_in_use', message: '该配置仍有运行中的任务，暂时不能更换协议、模型、密钥或接口地址' }, 409);
     if (parsed.data.maxConcurrency !== undefined && parsed.data.maxConcurrency < Number(current.running_count)) {
       return c.json({ error: 'concurrency_in_use', message: `并发上限不能低于当前运行数 ${Number(current.running_count)}` }, 409);
     }
-    if (parsed.data.textApiKey || parsed.data.imageApiKey) {
-      const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND id <> ? AND status <> 'DELETED' AND (text_api_key = ? OR image_api_key = ?) LIMIT 1")
-        .bind(tenantId, keyId, parsed.data.textApiKey ?? '', parsed.data.imageApiKey ?? '').first();
+    if (parsed.data.apiKey) {
+      const duplicate = await c.env.DB.prepare("SELECT id FROM ai_api_keys WHERE tenant_id = ? AND id <> ? AND status <> 'DELETED' AND kind = ? AND ((kind = 'TEXT' AND text_api_key = ?) OR (kind = 'IMAGE' AND image_api_key = ?)) LIMIT 1")
+        .bind(tenantId, keyId, kind, parsed.data.apiKey, parsed.data.apiKey).first();
       if (duplicate) return c.json({ error: 'duplicate_key', message: '该 API Key 已存在' }, 409);
     }
-    const textProtocol = parsed.data.textProtocol ?? (String(current.text_protocol) as TextProtocol);
-    const textModel = parsed.data.textModel ?? String(current.text_model);
-    const textApiUrl = parsed.data.textApiUrl ?? String(current.text_api_url);
-    const textApiKey = parsed.data.textApiKey ?? String(current.text_api_key);
-    const imageProtocol = parsed.data.imageProtocol ?? (String(current.image_protocol) as ImageProtocol);
-    const imageModel = parsed.data.imageModel ?? String(current.image_model);
-    const imageApiUrl = parsed.data.imageApiUrl ?? String(current.image_api_url);
-    const imageApiKey = parsed.data.imageApiKey ?? String(current.image_api_key);
-    const textKeyHint = maskApiKey(textApiKey); const imageKeyHint = maskApiKey(imageApiKey);
     const timestamp = now();
-    await c.env.DB.prepare('UPDATE ai_api_keys SET base_url = ?, text_base_url = ?, image_base_url = ?, api_key = ?, key_hint = ?, text_protocol = ?, text_model = ?, text_api_url = ?, text_api_key = ?, text_key_hint = ?, image_protocol = ?, image_model = ?, image_api_url = ?, image_api_key = ?, image_key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-      .bind(textApiUrl, textApiUrl, imageApiUrl, textApiKey, textKeyHint, textProtocol, textModel, textApiUrl, textApiKey, textKeyHint, imageProtocol, imageModel, imageApiUrl, imageApiKey, imageKeyHint, parsed.data.maxConcurrency ?? Number(current.max_concurrency), parsed.data.status ?? String(current.status), timestamp, keyId, tenantId).run();
     const maxConcurrency = parsed.data.maxConcurrency ?? Number(current.max_concurrency);
-    const runningCount = Number(current.running_count);
-    return c.json({ data: { id: keyId, textProtocol, textModel, textApiUrl, textKeyHint, imageProtocol, imageModel, imageApiUrl, imageKeyHint, maxConcurrency, runningCount, availableConcurrency: Math.max(maxConcurrency - runningCount, 0), status: parsed.data.status ?? String(current.status), createdAt: String(current.created_at), updatedAt: timestamp } });
+    const status = parsed.data.status ?? String(current.status);
+    const next = { ...current, max_concurrency: maxConcurrency, status, updated_at: timestamp };
+    if (kind === 'TEXT') {
+      const protocol = parsed.data.protocol ?? String(current.text_protocol);
+      const model = parsed.data.model ?? String(current.text_model);
+      const apiUrl = parsed.data.apiUrl ?? String(current.text_api_url);
+      const apiKey = parsed.data.apiKey ?? String(current.text_api_key);
+      const keyHint = parsed.data.apiKey ? maskApiKey(parsed.data.apiKey) : String(current.text_key_hint);
+      await c.env.DB.prepare('UPDATE ai_api_keys SET base_url = ?, text_base_url = ?, api_key = ?, key_hint = ?, text_protocol = ?, text_model = ?, text_api_url = ?, text_api_key = ?, text_key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(apiUrl, apiUrl, apiKey, keyHint, protocol, model, apiUrl, apiKey, keyHint, maxConcurrency, status, timestamp, keyId, tenantId).run();
+      Object.assign(next, { text_protocol: protocol, text_model: model, text_api_url: apiUrl, text_api_key: apiKey, text_key_hint: keyHint });
+    } else {
+      const protocol = parsed.data.protocol ?? String(current.image_protocol);
+      const model = parsed.data.model ?? String(current.image_model);
+      const apiUrl = parsed.data.apiUrl ?? String(current.image_api_url);
+      const apiKey = parsed.data.apiKey ?? String(current.image_api_key);
+      const keyHint = parsed.data.apiKey ? maskApiKey(parsed.data.apiKey) : String(current.image_key_hint);
+      await c.env.DB.prepare('UPDATE ai_api_keys SET base_url = ?, image_base_url = ?, api_key = ?, key_hint = ?, image_protocol = ?, image_model = ?, image_api_url = ?, image_api_key = ?, image_key_hint = ?, max_concurrency = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(apiUrl, apiUrl, apiKey, keyHint, protocol, model, apiUrl, apiKey, keyHint, maxConcurrency, status, timestamp, keyId, tenantId).run();
+      Object.assign(next, { image_protocol: protocol, image_model: model, image_api_url: apiUrl, image_api_key: apiKey, image_key_hint: keyHint });
+    }
+    return c.json({ data: mapStoredAiKey(next) });
   });
 
   app.delete(`${prefix}/ai-keys/:keyId`, async (c) => {
@@ -1952,6 +2421,62 @@ function registerApi(prefix: string) {
       ON CONFLICT(id) DO UPDATE SET sidebar_bg = excluded.sidebar_bg, sidebar_text = excluded.sidebar_text, sidebar_accent = excluded.sidebar_accent, updated_at = excluded.updated_at`)
       .bind(sidebarBg.toLowerCase(), sidebarText.toLowerCase(), sidebarAccent.toLowerCase(), now()).run();
     return c.json({ data: { sidebarBg: sidebarBg.toLowerCase(), sidebarText: sidebarText.toLowerCase(), sidebarAccent: sidebarAccent.toLowerCase() } });
+  });
+
+  app.get(`${prefix}/media-settings`, async (c) => {
+    const row = await c.env.DB.prepare(mediaSettingsSelect).first<MediaSettingsRow>();
+    return c.json({ data: presentMediaSettings(row) });
+  });
+
+  app.put(`${prefix}/media-settings`, async (c) => {
+    if (!c.get('isSuperAdmin')) return c.json({ error: 'forbidden', message: '只有总控账号可以修改图库配置' }, 403);
+    const parsed = mediaSettingsSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: mediaIssue(parsed.error) }, 400);
+    const resolved = await resolveMediaSettings(c.env.DB, parsed.data);
+    if ('error' in resolved) return c.json({ error: 'invalid_request', message: resolved.error }, 400);
+    if (resolved.value.enabled && c.env.probeMediaStore) {
+      try {
+        await c.env.probeMediaStore(mediaProbeInput(resolved.value));
+      } catch (error) {
+        return c.json({ error: 'media_unreachable', message: error instanceof Error ? error.message : '无法连接图库' }, 400);
+      }
+    }
+    const timestamp = now();
+    const saved = resolved.value;
+    await c.env.DB.prepare(`INSERT INTO app_media_settings (
+        id, enabled, endpoint, region, bucket, access_key_id, access_key_hint, secret_access_key, secret_hint, public_base_url, force_path_style, updated_at
+      ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        enabled = excluded.enabled,
+        endpoint = excluded.endpoint,
+        region = excluded.region,
+        bucket = excluded.bucket,
+        access_key_id = excluded.access_key_id,
+        access_key_hint = excluded.access_key_hint,
+        secret_access_key = excluded.secret_access_key,
+        secret_hint = excluded.secret_hint,
+        public_base_url = excluded.public_base_url,
+        force_path_style = excluded.force_path_style,
+        updated_at = excluded.updated_at`)
+      .bind(saved.enabled ? 1 : 0, saved.endpoint, saved.region, saved.bucket, saved.accessKeyId, saved.accessKeyHint, saved.secretAccessKey, saved.secretHint, saved.publicBaseUrl, saved.forcePathStyle ? 1 : 0, timestamp)
+      .run();
+    const row = await c.env.DB.prepare(mediaSettingsSelect).first<MediaSettingsRow>();
+    return c.json({ data: presentMediaSettings(row) });
+  });
+
+  app.post(`${prefix}/media-settings/test`, async (c) => {
+    if (!c.get('isSuperAdmin')) return c.json({ error: 'forbidden', message: '只有总控账号可以测试图库配置' }, 403);
+    if (!c.env.probeMediaStore) return c.json({ error: 'media_probe_unavailable', message: '当前服务不能测试图库连接' }, 400);
+    const parsed = mediaSettingsSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: mediaIssue(parsed.error) }, 400);
+    const resolved = await resolveMediaSettings(c.env.DB, parsed.data);
+    if ('error' in resolved) return c.json({ error: 'invalid_request', message: resolved.error }, 400);
+    try {
+      await c.env.probeMediaStore(mediaProbeInput(resolved.value));
+    } catch (error) {
+      return c.json({ error: 'media_unreachable', message: error instanceof Error ? error.message : '无法连接图库' }, 400);
+    }
+    return c.json({ data: { ok: true } });
   });
 
   app.get(`${prefix}/users`, async (c) => {
@@ -2290,7 +2815,10 @@ function registerApi(prefix: string) {
     const parsed = z.object({ tasks: z.array(aiTaskReferenceSchema).min(1).max(100) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择 1-100 条失败任务' }, 400);
     const tenantId = c.get('tenantId');
-    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    try {
+      if (parsed.data.tasks.some((task) => task.stage === 'TITLE' || task.stage === 'ARTICLE')) await ensureTenantAiReady(c.env, tenantId, 'TEXT');
+      if (parsed.data.tasks.some((task) => task.stage === 'THUMBNAIL')) await ensureTenantAiReady(c.env, tenantId, 'IMAGE');
+    } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const uniqueTasks = [...new Map(parsed.data.tasks.map((task) => [`${task.stage}:${task.id}`, task])).values()];
     const result = await retryFailedAiTasks(c.env, c.executionCtx, tenantId, uniqueTasks);
     return c.json({ data: { ...result, status: 'QUEUED', queuedAt: now() } }, 202);
@@ -2303,7 +2831,7 @@ function registerApi(prefix: string) {
     }).safeParse(c.req.param());
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '任务类型或任务 ID 不正确' }, 400);
     const tenantId = c.get('tenantId');
-    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    try { await ensureTenantAiReady(c.env, tenantId, parsed.data.stage === 'THUMBNAIL' ? 'IMAGE' : 'TEXT'); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const { stage, taskId } = parsed.data;
     const result = await retryFailedAiTasks(c.env, c.executionCtx, tenantId, [{ stage, id: taskId }]);
     if (!result.retried) return c.json({ error: 'not_retryable', message: '任务不存在或当前不是失败状态' }, 409);
@@ -2460,11 +2988,11 @@ function registerApi(prefix: string) {
     const categoryId = c.req.param('categoryId'); const tenantId = c.get('tenantId');
     const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
-    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
+    if (boundary.parent_id) return c.json({ error: 'primary_category_required', message: '广告池属于一级分类' }, 409);
     const [rows, settings, channels] = await Promise.all([
       c.env.DB.prepare('SELECT * FROM ad_posts WHERE category_id = ? AND tenant_id = ? ORDER BY created_at ASC, id ASC LIMIT 100').bind(categoryId, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare('SELECT ad_pool_enabled, ad_interval_hours, ad_last_published_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ ad_pool_enabled: number; ad_interval_hours: number; ad_last_published_at: string | null }>(),
-      c.env.DB.prepare("SELECT name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 1 AND status = 'ACTIVE' ORDER BY updated_at DESC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
+      collectedAdTargets(c.env.DB, tenantId, categoryId),
     ]);
     const enabled = Number(settings?.ad_pool_enabled ?? 0) === 1;
     const intervalHours = Math.max(0, Number(settings?.ad_interval_hours ?? 168));
@@ -2482,7 +3010,7 @@ function registerApi(prefix: string) {
     const categoryId = c.req.param('categoryId'); const tenantId = c.get('tenantId');
     const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
-    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
+    if (boundary.parent_id) return c.json({ error: 'primary_category_required', message: '广告池属于一级分类' }, 409);
     const parsed = z.object({ enabled: z.boolean().optional(), intervalHours: z.number().int().min(1).max(2160).optional() }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请设置是否开启，以及 1-2160 小时的推送间隔', details: parsed.error.flatten() }, 400);
     if (parsed.data.enabled === undefined && parsed.data.intervalHours === undefined) return c.json({ error: 'invalid_request', message: '没有要更新的广告池设置' }, 400);
@@ -2503,9 +3031,11 @@ function registerApi(prefix: string) {
     const categoryId = c.req.param('categoryId'); const tenantId = c.get('tenantId');
     const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
-    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告池只属于二级分类' }, 409);
+    if (boundary.parent_id) return c.json({ error: 'primary_category_required', message: '广告池属于一级分类' }, 409);
     const parsed = adPostSchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请填写图片地址、文案，按钮链接需为有效 URL', details: parsed.error.flatten() }, 400);
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '请上传图片或填写图片地址，并填写文案，按钮链接需为有效 URL', details: parsed.error.flatten() }, 400);
+    const imageError = await assertAdImageUrl(c.env, tenantId, parsed.data.imageUrl);
+    if (imageError) return c.json({ error: 'invalid_request', message: imageError }, 400);
     const timestamp = now();
     const id = newId('ad');
     const content = parsed.data.content;
@@ -2524,7 +3054,15 @@ function registerApi(prefix: string) {
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '广告帖字段格式不正确', details: parsed.error.flatten() }, 400);
     const updates: string[] = []; const values: unknown[] = [];
     if (parsed.data.content !== undefined) { updates.push('content = ?'); values.push(parsed.data.content); }
-    if (parsed.data.imageUrl !== undefined) { updates.push('image_url = ?'); values.push(parsed.data.imageUrl); }
+    let previousImage = '';
+    if (parsed.data.imageUrl !== undefined) {
+      const imageError = await assertAdImageUrl(c.env, tenantId, parsed.data.imageUrl);
+      if (imageError) return c.json({ error: 'invalid_request', message: imageError }, 400);
+      const currentImage = await c.env.DB.prepare('SELECT image_url FROM ad_posts WHERE id = ? AND tenant_id = ? LIMIT 1').bind(adId, tenantId).first<{ image_url: string }>();
+      previousImage = currentImage?.image_url ?? '';
+      updates.push('image_url = ?');
+      values.push(parsed.data.imageUrl);
+    }
     if (parsed.data.buttons !== undefined) { updates.push('buttons = ?'); values.push(JSON.stringify(parsed.data.buttons)); }
     if (parsed.data.status !== undefined) { updates.push('status = ?'); values.push(parsed.data.status); }
     if (parsed.data.name !== undefined || parsed.data.content !== undefined) {
@@ -2536,12 +3074,48 @@ function registerApi(prefix: string) {
     updates.push('updated_at = ?');
     values.push(now(), adId, tenantId);
     await c.env.DB.prepare(`UPDATE ad_posts SET ${updates.join(', ')} WHERE id = ? AND tenant_id = ?`).bind(...values).run();
+    if (previousImage && parsed.data.imageUrl && previousImage !== parsed.data.imageUrl) await deleteStoredAdImage(c.env, tenantId, previousImage);
     const row = await c.env.DB.prepare('SELECT * FROM ad_posts WHERE id = ? AND tenant_id = ? LIMIT 1').bind(adId, tenantId).first<Record<string, unknown>>();
     return c.json({ data: row ? mapAdPost(row) : null });
   });
 
+  app.post(`${prefix}/categories/:categoryId/ads/images`, async (c) => {
+    const categoryId = c.req.param('categoryId'); const tenantId = c.get('tenantId');
+    const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
+    if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
+    if (boundary.parent_id) return c.json({ error: 'primary_category_required', message: '广告池属于一级分类' }, 409);
+    if (!c.env.ASSETS) return c.json({ error: 'media_unavailable', message: '图库不可用，请先配置 Cloudflare R2' }, 409);
+    const body = await c.req.parseBody().catch(() => null);
+    const uploaded = body?.file ?? body?.image;
+    const file = Array.isArray(uploaded) ? uploaded[0] : uploaded;
+    if (!(file instanceof File)) return c.json({ error: 'invalid_request', message: '请选择要上传的图片' }, 400);
+    if (file.size <= 0 || file.size > adImageLimit) return c.json({ error: 'invalid_request', message: '图片不能超过 10MB' }, 400);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.byteLength <= 0 || bytes.byteLength > adImageLimit) return c.json({ error: 'invalid_request', message: '图片不能超过 10MB' }, 400);
+    const kind = sniffAdImage(bytes);
+    if (!kind) return c.json({ error: 'invalid_request', message: '只支持 JPG、PNG、WEBP、GIF' }, 400);
+    const filename = `${newId('adimg')}.${kind.ext}`;
+    const key = `ads/${tenantId}/${filename}`;
+    await c.env.ASSETS.put(key, bytes, { httpMetadata: { contentType: kind.contentType, cacheControl: 'public, max-age=31536000' } });
+    const imageUrl = storedAdImageUrl(c.env, tenantId, filename, await mediaLibraryPublicBase(c.env.DB));
+    return c.json({ data: { imageUrl } }, 201);
+  });
+
+  app.get(`${prefix}/ad-images/:tenant/:filename`, async (c) => {
+    const tenantId = c.get('tenantId');
+    const assetTenant = decodeURIComponent(c.req.param('tenant'));
+    const filename = decodeURIComponent(c.req.param('filename') ?? '').toLowerCase();
+    if (assetTenant !== tenantId || !c.env.ASSETS || !adImageName.test(filename)) return c.json({ error: 'not_found', message: '图片不存在或无权访问' }, 404);
+    const object = await c.env.ASSETS.get(`ads/${tenantId}/${filename}`);
+    if (!object) return c.json({ error: 'not_found', message: '图片不存在或无权访问' }, 404);
+    return new Response(object.body, { headers: { 'content-type': object.httpMetadata?.contentType || adImageContentType(filename), 'cache-control': 'private, max-age=3600' } });
+  });
+
   app.delete(`${prefix}/categories/:categoryId/ads/:adId`, async (c) => {
     const categoryId = c.req.param('categoryId'); const adId = c.req.param('adId'); const tenantId = c.get('tenantId');
+    const existing = await c.env.DB.prepare('SELECT image_url FROM ad_posts WHERE id = ? AND category_id = ? AND tenant_id = ? LIMIT 1').bind(adId, categoryId, tenantId).first<{ image_url: string }>();
+    if (!existing) return c.json({ error: 'not_found', message: '广告帖不存在或无权访问' }, 404);
+    await deleteStoredAdImage(c.env, tenantId, existing.image_url);
     const result = await c.env.DB.prepare('DELETE FROM ad_posts WHERE id = ? AND category_id = ? AND tenant_id = ?').bind(adId, categoryId, tenantId).run();
     return result.meta.changes ? c.json({ ok: true, id: adId }) : c.json({ error: 'not_found', message: '广告帖不存在或无权访问' }, 404);
   });
@@ -2550,7 +3124,7 @@ function registerApi(prefix: string) {
     const categoryId = c.req.param('categoryId'); const adId = c.req.param('adId'); const tenantId = c.get('tenantId');
     const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
     if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
-    if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '广告发布只属于二级分类' }, 409);
+    if (boundary.parent_id) return c.json({ error: 'primary_category_required', message: '广告发布属于一级分类' }, 409);
     const result = await publishAdPost(c.env, tenantId, categoryId, adId);
     const data = { sent: result.sent, failed: result.failed, truncated: result.truncated, publishedAt: result.publishedAt };
     if (!result.ok) {
@@ -2559,6 +3133,87 @@ function registerApi(prefix: string) {
       return c.json({ error: code, message: result.error, data }, status);
     }
     return c.json({ data });
+  });
+
+  app.get(`${prefix}/categories/:categoryId/ad-cleanup`, async (c) => {
+    try {
+      return c.json({ data: await getChannelCleanup(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '') });
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.put(`${prefix}/categories/:categoryId/ad-cleanup`, async (c) => {
+    const parsed = z.object({ mode: z.enum(['OFF', 'OBSERVE', 'DELETE']) }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '清理模式不正确' }, 400);
+    try {
+      return c.json({ data: await setChannelCleanupMode(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '', parsed.data.mode) });
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.post(`${prefix}/categories/:categoryId/ad-cleanup/webhook`, async (c) => {
+    try {
+      return c.json({ data: await reconnectChannelCleanup(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '') });
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.put(`${prefix}/categories/:categoryId/ad-cleanup/logs`, async (c) => {
+    const parsed = z.object({ retentionDays: z.number().int().min(1).max(3650) }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: '自动清理天数请填写 1 到 3650 的整数' }, 400);
+    try {
+      return c.json({ data: await setCleanupLogRetention(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '', parsed.data.retentionDays) });
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.delete(`${prefix}/categories/:categoryId/ad-cleanup/logs`, async (c) => {
+    try {
+      return c.json({ data: await clearChannelCleanupLogs(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '') });
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.post(`${prefix}/categories/:categoryId/ad-cleanup/rules`, async (c) => {
+    const parsed = adBlockRuleSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: parsed.error.issues[0]?.message ?? '规则格式不正确' }, 400);
+    try {
+      return c.json({ data: await createAdBlockRule(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '', parsed.data) }, 201);
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.patch(`${prefix}/categories/:categoryId/ad-cleanup/rules/:ruleId`, async (c) => {
+    const parsed = adBlockRuleSchema.partial().safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request', message: parsed.error.issues[0]?.message ?? '规则格式不正确' }, 400);
+    try {
+      return c.json({ data: await updateAdBlockRule(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '', c.req.param('ruleId') ?? '', parsed.data) });
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.delete(`${prefix}/categories/:categoryId/ad-cleanup/rules/:ruleId`, async (c) => {
+    try {
+      await deleteAdBlockRule(c.env, c.get('tenantId'), c.req.param('categoryId') ?? '', c.req.param('ruleId') ?? '');
+      return c.json({ ok: true, id: c.req.param('ruleId') });
+    } catch (error) {
+      if (error instanceof CleanupError) return c.json({ error: 'channel_cleanup_failed', message: error.message }, error.status);
+      throw error;
+    }
   });
 
   app.get(`${prefix}/categories/:categoryId/ai`, async (c) => {
@@ -2596,7 +3251,11 @@ function registerApi(prefix: string) {
     if (!ctx) return c.json({ error: 'not_found', message: '一级分类不存在或无权访问' }, 404);
     const parsed = z.object({ topic: z.string().trim().min(1).max(160), count: z.number().int().min(1).max(20), instruction: z.string().trim().max(500).optional(), fullPipeline: z.boolean().optional().default(false) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请输入主题并设置 1-20 个标题', details: parsed.error.flatten() }, 400);
-    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    if (topicLooksLikeUrl(parsed.data.topic)) return c.json({ error: 'invalid_request', message: '选题不能是网址' }, 400);
+    const recent = await c.env.DB.prepare('SELECT COUNT(*) AS total FROM ai_titles WHERE tenant_id = ? AND category_id = ? AND created_at >= ?')
+      .bind(tenantId, categoryId, new Date(Date.now() - 10 * 60 * 1000).toISOString()).first<{ total: number }>();
+    if (Number(recent?.total ?? 0) + parsed.data.count > 20) return c.json({ error: 'title_rate_limited', message: '这个分类 10 分钟内最多新增 20 个标题，请稍后再试' }, 429);
+    try { await ensureTenantAiReady(c.env, tenantId, 'TEXT'); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const { topic, count, instruction, fullPipeline } = parsed.data; const timestamp = now(); const statements: PreparedStatement[] = [];
     const titles: Array<Record<string, unknown>> = [];
     const titleIds: string[] = [];
@@ -2619,7 +3278,7 @@ function registerApi(prefix: string) {
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '内容生产只属于二级分类' }, 409);
     const parsed = z.object({ titleIds: z.array(z.string().min(1)).min(1).max(20) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择 1-20 个分类标题', details: parsed.error.flatten() }, 400);
-    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    try { await ensureTenantAiReady(c.env, tenantId, 'TEXT'); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const ids = [...new Set(parsed.data.titleIds)]; const placeholders = ids.map(() => '?').join(',');
     const result = await c.env.DB.prepare(`SELECT * FROM ai_titles WHERE id IN (${placeholders}) AND category_id = ? AND tenant_id = ?`).bind(...ids, categoryId, tenantId).all<Record<string, unknown>>();
     if ((result.results ?? []).length !== ids.length) return c.json({ error: 'category_boundary_violation', message: '标题不存在或不属于当前分类' }, 409);
@@ -2663,7 +3322,7 @@ function registerApi(prefix: string) {
     if (!boundary.parent_id) return c.json({ error: 'secondary_category_required', message: '内容生产只属于二级分类' }, 409);
     const parsed = z.object({ articleIds: z.array(z.string().min(1)).min(1).max(20) }).safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'invalid_request', message: '请选择 1-20 篇内容', details: parsed.error.flatten() }, 400);
-    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    try { await ensureTenantAiReady(c.env, tenantId, 'IMAGE'); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const ids = [...new Set(parsed.data.articleIds)]; const placeholders = ids.map(() => '?').join(',');
     const result = await c.env.DB.prepare(`SELECT * FROM ai_articles WHERE id IN (${placeholders}) AND category_id = ? AND tenant_id = ? AND status = 'COMPLETED'`).bind(...ids, categoryId, tenantId).all<Record<string, unknown>>();
     if ((result.results ?? []).length !== ids.length) return c.json({ error: 'category_boundary_violation', message: '内容不存在、未完成或不属于当前分类' }, 409);
@@ -2703,7 +3362,7 @@ function registerApi(prefix: string) {
     const categoryId = c.req.param('categoryId'); const titleId = c.req.param('titleId'); const tenantId = c.get('tenantId');
     const row = await c.env.DB.prepare("SELECT id FROM ai_titles WHERE id = ? AND category_id = ? AND tenant_id = ? AND status = 'FAILED' LIMIT 1").bind(titleId, categoryId, tenantId).first();
     if (!row) return c.json({ error: 'not_retryable', message: '标题不存在、无权访问或当前不是失败状态' }, 409);
-    try { await ensureTenantAiReady(c.env, tenantId); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
+    try { await ensureTenantAiReady(c.env, tenantId, 'TEXT'); } catch (error) { return c.json({ error: 'ai_not_configured', message: errorText(error, 'AI 配置不可用') }, 409); }
     const timestamp = now();
     await c.env.DB.prepare("UPDATE ai_titles SET status = 'QUEUED', ai_key_id = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'FAILED'").bind(timestamp, titleId, tenantId).run();
     await enqueueProductionJobs(c.env, c.executionCtx, [{ type: 'title', tenantId, categoryId, titleId }]);
@@ -2800,6 +3459,7 @@ function registerApi(prefix: string) {
         }
         throw error;
       }
+      if (type === 'bots') await syncBotWebhook(c.env, id, tenantId).catch((error) => console.error(JSON.stringify({ event: 'bot_webhook_sync_failed', message: error instanceof Error ? error.message : String(error) })));
       const row = await c.env.DB.prepare(`SELECT * FROM ${table} WHERE id = ? AND category_id = ? AND tenant_id = ?`).bind(id, categoryId, tenantId).first<Record<string, unknown>>();
       return c.json({ data: row ? mapResource(type, row) : null }, 201);
     });
@@ -2857,7 +3517,36 @@ function registerApi(prefix: string) {
         const bound = await findBoundChannel(c.env.DB, tenantId, String(input.chatId), resourceId);
         if (bound) return c.json({ error: 'channel_already_bound', message: channelBoundMessage(bound.category_name) }, 409);
       }
-      add('name', 'name', input.name); add('status', 'status', input.status); if (type === 'bots') { add('username', 'username', input.username); } else if (type === 'buttons') { add('label', 'label', input.label); add('url', 'url', input.url); add('sortOrder', 'sort_order', input.sortOrder); } else if (type === 'channels') { add('username', 'username', input.username); add('chatId', 'chat_id', input.chatId); if (input.accountKey !== undefined) add('accountKey', 'account_key', input.accountKey || null); if (input.isCollected !== undefined) add('isCollected', 'is_collected', sqliteFlag(input.isCollected)); } else { add('description', 'description', input.description ?? null); if (input.silent !== undefined) add('silent', 'silent', sqliteFlag(input.silent)); if (input.buttons !== undefined) add('buttons', 'buttons_json', JSON.stringify(input.buttons)); }
+      if (type === 'channels' && input.isCollected === false) {
+        input.adCleanupEnabled = false;
+        input.replacePreviousPush = false;
+        input.pushTtlMinutes = null;
+      } else if (type === 'channels' && (input.replacePreviousPush === true || typeof input.pushTtlMinutes === 'number')) {
+        const collected = input.isCollected !== undefined ? Boolean(input.isCollected) : Number(current.is_collected) === 1;
+        if (!collected) return c.json({ error: 'channel_not_collected', message: '请先收录该频道，再设置推送删除' }, 409);
+        if (String(input.status ?? current.status) !== 'ACTIVE') return c.json({ error: 'channel_inactive', message: '请先启用该频道，再设置推送删除' }, 409);
+        const deletionBot = await c.env.DB.prepare("SELECT token_ciphertext FROM bots WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' ORDER BY updated_at DESC LIMIT 1").bind(boundary.parent_id, tenantId).first<{ token_ciphertext: string }>();
+        if (!deletionBot) return c.json({ error: 'bot_required', message: '请先在一级分类启用带有效 Token 的机器人' }, 409);
+        try {
+          await assertBotCanDeleteChannelMessages(deletionBot.token_ciphertext, String(input.chatId ?? current.chat_id));
+        } catch (error) {
+          return c.json({ error: 'channel_cleanup_permission', message: error instanceof Error ? error.message : '机器人没有删除消息权限' }, error instanceof CleanupError ? error.status : 409);
+        }
+      }
+      if (type === 'channels' && input.adCleanupEnabled === true) {
+        const collected = input.isCollected !== undefined ? Boolean(input.isCollected) : Number(current.is_collected) === 1;
+        if (!collected) return c.json({ error: 'channel_not_collected', message: '请先收录该频道，再开启广告清理' }, 409);
+        if (String(input.status ?? current.status) !== 'ACTIVE') return c.json({ error: 'channel_inactive', message: '请先启用该频道，再开启广告清理' }, 409);
+        const cleanupBot = await c.env.DB.prepare("SELECT token_ciphertext FROM bots WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' ORDER BY updated_at DESC LIMIT 1").bind(boundary.parent_id, tenantId).first<{ token_ciphertext: string }>();
+        if (!cleanupBot) return c.json({ error: 'bot_required', message: '请先在一级分类启用带有效 Token 的机器人' }, 409);
+        try {
+          await assertBotCanDeleteChannelMessages(cleanupBot.token_ciphertext, String(input.chatId ?? current.chat_id));
+        } catch (error) {
+          return c.json({ error: 'channel_cleanup_permission', message: error instanceof Error ? error.message : '机器人没有删除消息权限' }, error instanceof CleanupError ? error.status : 409);
+        }
+        if (boundary.parent_id) await syncParentWebhooks(c.env, tenantId, boundary.parent_id).catch(() => undefined);
+      }
+      add('name', 'name', input.name); add('status', 'status', input.status); if (type === 'bots') { add('username', 'username', input.username); } else if (type === 'buttons') { add('label', 'label', input.label); add('url', 'url', input.url); add('sortOrder', 'sort_order', input.sortOrder); } else if (type === 'channels') { add('username', 'username', input.username); add('chatId', 'chat_id', input.chatId); if (input.accountKey !== undefined) add('accountKey', 'account_key', input.accountKey || null); if (input.isCollected !== undefined) add('isCollected', 'is_collected', sqliteFlag(input.isCollected)); if (input.adCleanupEnabled !== undefined) add('adCleanupEnabled', 'ad_cleanup_enabled', sqliteFlag(input.adCleanupEnabled)); if (input.replacePreviousPush !== undefined) add('replacePreviousPush', 'replace_previous_push', sqliteFlag(input.replacePreviousPush)); if (input.pushTtlMinutes !== undefined) add('pushTtlMinutes', 'push_ttl_minutes', input.pushTtlMinutes); } else { add('description', 'description', input.description ?? null); if (input.silent !== undefined) add('silent', 'silent', sqliteFlag(input.silent)); if (input.buttons !== undefined) add('buttons', 'buttons_json', JSON.stringify(input.buttons)); }
       if (updates.length) {
         updates.push('updated_at = ?');
         values.push(now(), resourceId, categoryId, tenantId);
@@ -2871,6 +3560,7 @@ function registerApi(prefix: string) {
           throw error;
         }
       }
+      if (type === 'bots') await syncBotWebhook(c.env, resourceId, tenantId).catch((error) => console.error(JSON.stringify({ event: 'bot_webhook_sync_failed', message: error instanceof Error ? error.message : String(error) })));
       const row = await c.env.DB.prepare(`SELECT * FROM ${table} WHERE id = ? AND category_id = ? AND tenant_id = ?`).bind(resourceId, categoryId, tenantId).first<Record<string, unknown>>();
       return c.json({ data: row ? mapResource(type, row) : null });
     });
@@ -2879,6 +3569,7 @@ function registerApi(prefix: string) {
       const boundary = await getCategoryBoundary(c.env.DB, categoryId, tenantId);
       if (!boundary) return c.json({ error: 'not_found', message: '分类不存在或无权访问' }, 404);
       if (type === 'channels' ? !boundary.parent_id : Boolean(boundary.parent_id)) return c.json({ error: 'category_level_mismatch', message: type === 'channels' ? '频道只属于二级分类' : '该资源只属于一级分类' }, 409);
+      if (type === 'bots') await clearBotWebhook(c.env, resourceId, tenantId).catch(() => undefined);
       const result = await c.env.DB.prepare(`DELETE FROM ${table} WHERE id = ? AND category_id = ? AND tenant_id = ?`).bind(resourceId, categoryId, tenantId).run();
       return result.meta.changes ? c.json({ ok: true, id: resourceId }) : c.json({ error: 'not_found', message: '资源不存在或不属于当前分类' }, 404);
     });
@@ -2890,11 +3581,18 @@ registerApi('/api/v1');
 
 app.get('/health', (c) => c.json({ ok: true, service: 'tg-channel-api' }));
 
+app.post('/api/telegram/webhook/:botId', async (c) => {
+  const update = await c.req.json().catch(() => null);
+  return handleTelegramWebhook(c.env, c.req.param('botId') ?? '', c.req.header('x-telegram-bot-api-secret-token'), update);
+});
+
 export async function runServerScheduledTasks(env: Env) {
   await recoverStaleTextJobs(env);
   await recoverPendingThumbnailPolls(env);
   await drainDuePublishes(env);
   await drainDueAdPublishes(env);
+  await drainDuePushDeletions(env);
+  await drainPendingChannelCleanups(env);
 }
 
 export { app };

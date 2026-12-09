@@ -8,7 +8,7 @@
     "dev:worker": "tsx watch src/ai-worker.ts",
     "dev:scheduler": "tsx watch src/scheduler.ts",
     "db:migrate": "tsx src/migrate.ts",
-    "test:publishing": "node --import tsx --test tests/publishing.test.mjs",
+    "test:publishing": "node --import tsx --test tests/publishing.test.mjs tests/public-url.test.mjs",
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && node scripts/build.mjs"
   },

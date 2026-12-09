@@ -41,7 +41,7 @@ import {
   UserAddOutlined,
   UserOutlined,
 } from '@ant-design/icons';
-import { clearAiTaskLogs, createAiApiKey, createUser, deleteAiApiKey, deleteAiTaskLogs, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAiTasks, getAuthStatus, getCategories, getCurrentUser, getUiSettings, getUsers, login, logout, publishAdPost, publishComposedPost, retryAiTasks, saveAiSettings, saveCategory, saveResource, saveUiSettings, setTenantId, setupAdmin, updateAiApiKey, updateUser } from './api';
+import { clearAiTaskLogs, createAiApiKey, createUser, deleteAiApiKey, deleteAiTaskLogs, deleteCategory, deleteResource, deleteUser, describePublishResult, getAiSettings, getAiTasks, getAuthStatus, getCategories, getCurrentUser, getMediaSettings, getUiSettings, getUsers, login, logout, publishAdPost, publishComposedPost, retryAiTasks, saveAiSettings, saveCategory, saveMediaSettings, saveResource, saveUiSettings, setTenantId, setupAdmin, testMediaSettings, updateAiApiKey, updateUser } from './api';
 import AiTaskLogPanel from './components/AiTaskLogPanel';
 import BrandLogo from './components/BrandLogo';
 import CategoryTreeNav from './components/CategoryTreeNav';
@@ -49,7 +49,7 @@ import { CategoryOverview, PrimaryCategoryWorkspace, SecondaryCategoryWorkspace 
 import SystemSettingsPanel from './components/SystemSettingsPanel';
 import { resourceList, resourceMeta, resourceSummary, resourceTitle, statusTag } from './components/categoryDisplay';
 import { TelegramButtonGrid, TemplateSendPreview } from './components/TelegramButtonGrid';
-import type { AiImageProtocol, AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, AiTextProtocol, ButtonTemplate, Category, Channel, ComposedPost, ContentFormat, CurrentUser, ResourceStatus, ResourceType, Bot, UiTheme, UserAccount } from './types';
+import type { AiApiKey, AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, ButtonTemplate, Category, Channel, ComposedPost, ContentFormat, CurrentUser, MediaLibraryInput, MediaLibrarySettings, ResourceStatus, ResourceType, Bot, UiTheme, UserAccount } from './types';
 import { contentFormats, primaryPromptPlaceholder, secondaryPromptPlaceholder } from './contentPrompt';
 import { defaultUiTheme, sidebarCssVars } from './uiTheme';
 
@@ -104,6 +104,10 @@ export default function App() {
   const [savedUiTheme, setSavedUiTheme] = useState<UiTheme>(defaultUiTheme);
   const [uiTheme, setUiTheme] = useState<UiTheme>(defaultUiTheme);
   const [appearanceSaving, setAppearanceSaving] = useState(false);
+  const [mediaSettings, setMediaSettings] = useState<MediaLibrarySettings>();
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaSaving, setMediaSaving] = useState(false);
+  const [mediaTesting, setMediaTesting] = useState(false);
   const [aiTasks, setAiTasks] = useState<AiTaskRecord[]>([]);
   const [aiTaskView, setAiTaskView] = useState<AiTaskView>('queue');
   const [aiTaskSummary, setAiTaskSummary] = useState<AiTaskSummary>({ queued: 0, running: 0, completed: 0, failed: 0 });
@@ -332,11 +336,14 @@ export default function App() {
     setActiveMenu('settings');
     setUiTheme(savedUiTheme);
     setAiSettingsLoading(true);
-    try {
-      const settings = await getAiSettings();
-      setAiSettings(settings);
-    } catch (error) { message.error(error instanceof Error ? error.message : 'AI 配置加载失败'); }
-    finally { setAiSettingsLoading(false); }
+    setMediaLoading(true);
+    const [settingsResult, mediaResult] = await Promise.allSettled([getAiSettings(), getMediaSettings()]);
+    if (settingsResult.status === 'fulfilled') setAiSettings(settingsResult.value);
+    else message.error(settingsResult.reason instanceof Error ? settingsResult.reason.message : 'AI 配置加载失败');
+    if (mediaResult.status === 'fulfilled') setMediaSettings(mediaResult.value);
+    else message.error(mediaResult.reason instanceof Error ? mediaResult.reason.message : '图库配置加载失败');
+    setAiSettingsLoading(false);
+    setMediaLoading(false);
   }
 
   async function submitAppearance(theme: UiTheme) {
@@ -350,6 +357,31 @@ export default function App() {
     finally { setAppearanceSaving(false); }
   }
 
+  async function submitMediaSettings(values: MediaLibraryInput) {
+    setMediaSaving(true);
+    try {
+      const saved = await saveMediaSettings(values);
+      setMediaSettings(saved);
+      message.success('图库配置已保存，所有用户共用这一套 R2');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '图库保存失败');
+    } finally {
+      setMediaSaving(false);
+    }
+  }
+
+  async function testMediaConnection(values: MediaLibraryInput) {
+    setMediaTesting(true);
+    try {
+      await testMediaSettings(values);
+      message.success('已连上 Cloudflare R2');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '图库连接失败');
+    } finally {
+      setMediaTesting(false);
+    }
+  }
+
   async function submitAiSettings(values: { thumbnailWidth: number; thumbnailHeight: number }) {
     setAiSettingsLoading(true);
     try {
@@ -361,18 +393,18 @@ export default function App() {
     finally { setAiSettingsLoading(false); }
   }
 
-  async function addAiKey(values: { textProtocol: AiTextProtocol; textModel: string; textApiUrl: string; textApiKey: string; imageProtocol: AiImageProtocol; imageModel: string; imageApiUrl: string; imageApiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function addAiKey(values: { kind: AiApiKey['kind']; protocol: AiApiKey['protocol']; model: string; apiUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await createAiApiKey(values);
       setAiSettings(await getAiSettings());
-      message.success('AI 接口已添加');
+      message.success(values.kind === 'IMAGE' ? '图片接口已添加' : '文本接口已添加');
     } catch (error) {
       message.error(error instanceof Error ? error.message : 'AI 接口添加失败');
       throw error;
     }
   }
 
-  async function editAiKey(keyId: string, values: { textProtocol?: AiTextProtocol; textModel?: string; textApiUrl?: string; textApiKey?: string; imageProtocol?: AiImageProtocol; imageModel?: string; imageApiUrl?: string; imageApiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) {
+  async function editAiKey(keyId: string, values: { protocol?: AiApiKey['protocol']; model?: string; apiUrl?: string; apiKey?: string; maxConcurrency?: number; status?: 'ACTIVE' | 'INACTIVE' }) {
     try {
       await updateAiApiKey(keyId, values);
       setAiSettings(await getAiSettings());
@@ -729,7 +761,6 @@ export default function App() {
           ) : (
             <PrimaryCategoryWorkspace
               category={activeCategory}
-              secondaryItems={secondaryCategories(activeCategory.id)}
               primaryCategories={primaryCategories}
               childrenOf={secondaryCategories}
               onSelectCategory={selectCategory}
@@ -737,6 +768,7 @@ export default function App() {
               onEditCategory={openCategory}
               onDeleteCategory={confirmRemoveCategory}
               onEditResource={openResourceEditor}
+              onPreviewPost={setPreviewPost}
             />
           )
         ) : activeMenu === 'users' ? <Card className="workspace-card tenant-management-card" bordered={false}>
@@ -746,13 +778,20 @@ export default function App() {
           <SystemSettingsPanel
             canEditAppearance={currentUser.isSuperAdmin}
             canEditAi
+            canEditMedia={currentUser.isSuperAdmin}
             theme={uiTheme}
             aiSettings={aiSettings}
+            mediaSettings={mediaSettings}
             aiLoading={aiSettingsLoading}
+            mediaLoading={mediaLoading}
             appearanceSaving={appearanceSaving}
+            mediaSaving={mediaSaving}
+            mediaTesting={mediaTesting}
             onThemeChange={setUiTheme}
             onSaveAppearance={(theme) => void submitAppearance(theme)}
             onSaveAi={(values) => void submitAiSettings(values)}
+            onSaveMedia={submitMediaSettings}
+            onTestMedia={testMediaConnection}
             onCreateAiKey={addAiKey}
             onUpdateAiKey={editAiKey}
             onDeleteAiKey={removeAiKey}

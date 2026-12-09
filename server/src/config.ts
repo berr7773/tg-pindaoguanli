@@ -23,6 +23,7 @@ export const config = {
   jobLeaseSeconds: Math.max(positiveInteger(process.env.AI_JOB_LEASE_SECONDS, 900), 900),
   busyDelaySeconds: positiveInteger(process.env.AI_BUSY_DELAY_SECONDS, 5),
   schedulerIntervalSeconds: Math.max(positiveInteger(process.env.SCHEDULER_INTERVAL_SECONDS, 120), 15),
+  publicBaseUrl: process.env.PUBLIC_BASE_URL?.trim().replace(/\/+$/, '') || undefined,
   storageDriver: process.env.STORAGE_DRIVER === 's3' ? 's3' as const : 'local' as const,
   localStoragePath: process.env.LOCAL_STORAGE_PATH?.trim() || './data/media',
   s3: {

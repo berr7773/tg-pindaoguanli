@@ -1,3 +1,4 @@
+import './network.js';
 import { runServerScheduledTasks } from '../../core/src/index.ts';
 import { config } from './config.js';
 import { pool } from './db.js';

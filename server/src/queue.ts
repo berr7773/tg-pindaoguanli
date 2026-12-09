@@ -31,15 +31,29 @@ export async function claimJob(workerId: string, leaseSeconds: number): Promise<
        )
        AND (
          payload->>'type' IN ('titles', 'thumbnail-poll')
-         OR EXISTS (
-           SELECT 1 FROM ai_api_keys candidate_key
-           WHERE candidate_key.tenant_id = payload->>'tenantId'
-             AND candidate_key.status = 'ACTIVE'
-             AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> ''
-             AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> ''
-             AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> ''
-             AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> ''
-             AND candidate_key.running_count < candidate_key.max_concurrency
+         OR (
+           payload->>'type' IN ('title', 'article')
+           AND EXISTS (
+             SELECT 1 FROM ai_api_keys candidate_key
+             WHERE candidate_key.tenant_id = payload->>'tenantId'
+               AND candidate_key.status = 'ACTIVE'
+               AND candidate_key.kind = 'TEXT'
+               AND candidate_key.text_api_key <> '' AND candidate_key.text_api_url <> ''
+               AND candidate_key.text_model <> '' AND candidate_key.text_protocol <> ''
+               AND candidate_key.running_count < candidate_key.max_concurrency
+           )
+         )
+         OR (
+           payload->>'type' = 'thumbnail'
+           AND EXISTS (
+             SELECT 1 FROM ai_api_keys candidate_key
+             WHERE candidate_key.tenant_id = payload->>'tenantId'
+               AND candidate_key.status = 'ACTIVE'
+               AND candidate_key.kind = 'IMAGE'
+               AND candidate_key.image_api_key <> '' AND candidate_key.image_api_url <> ''
+               AND candidate_key.image_model <> '' AND candidate_key.image_protocol <> ''
+               AND candidate_key.running_count < candidate_key.max_concurrency
+           )
          )
        )
        ORDER BY available_at ASC, id ASC

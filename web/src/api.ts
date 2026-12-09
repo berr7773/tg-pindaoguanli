@@ -1,4 +1,4 @@
-import type { AdPoolSettings, AdPost, AiApiKey, AiArticle, AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, AiThumbnail, AiTitle, AiWorkspace, Category, ChannelAdminPermissions, ComposedPost, CurrentUser, GenerationLog, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
+import type { AdBlockMatchType, AdBlockRule, AdCleanupMode, AdPoolSettings, AdPost, AiApiKey, AiArticle, AiSettings, AiTaskRecord, AiTaskSummary, AiTaskView, AiThumbnail, AiTitle, AiWorkspace, Category, ChannelAdminPermissions, ChannelCleanupSettings, ComposedPost, CurrentUser, GenerationLog, MediaLibraryInput, MediaLibrarySettings, PublishResult, PublishSchedule, ResourceRecord, ResourceType, UiTheme, UserAccount } from './types';
 
 let activeTenantId = localStorage.getItem('tg-active-tenant') || 'default';
 const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -75,12 +75,12 @@ export async function saveAiSettings(input: { thumbnailWidth: number; thumbnailH
   await request('/api/ai-settings', { method: 'PUT', body: JSON.stringify(input) });
 }
 
-export async function createAiApiKey(input: { textProtocol: AiApiKey['textProtocol']; textModel: string; textApiUrl: string; textApiKey: string; imageProtocol: AiApiKey['imageProtocol']; imageModel: string; imageApiUrl: string; imageApiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
+export async function createAiApiKey(input: { kind: AiApiKey['kind']; protocol: AiApiKey['protocol']; model: string; apiUrl: string; apiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
   const payload = await request<{ data: AiApiKey }>('/api/ai-keys', { method: 'POST', body: JSON.stringify(input) });
   return payload.data;
 }
 
-export async function updateAiApiKey(keyId: string, input: { textProtocol?: AiApiKey['textProtocol']; textModel?: string; textApiUrl?: string; textApiKey?: string; imageProtocol?: AiApiKey['imageProtocol']; imageModel?: string; imageApiUrl?: string; imageApiKey?: string; maxConcurrency?: number; status?: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
+export async function updateAiApiKey(keyId: string, input: { protocol?: AiApiKey['protocol']; model?: string; apiUrl?: string; apiKey?: string; maxConcurrency?: number; status?: 'ACTIVE' | 'INACTIVE' }): Promise<AiApiKey> {
   const payload = await request<{ data: AiApiKey }>(`/api/ai-keys/${encodeURIComponent(keyId)}`, { method: 'PATCH', body: JSON.stringify(input) });
   return payload.data;
 }
@@ -97,6 +97,20 @@ export async function getUiSettings(): Promise<UiTheme> {
 export async function saveUiSettings(input: UiTheme): Promise<UiTheme> {
   const payload = await request<{ data: UiTheme }>('/api/ui-settings', { method: 'PUT', body: JSON.stringify(input) });
   return payload.data;
+}
+
+export async function getMediaSettings(): Promise<MediaLibrarySettings> {
+  const payload = await request<{ data: MediaLibrarySettings }>('/api/media-settings');
+  return payload.data;
+}
+
+export async function saveMediaSettings(input: MediaLibraryInput): Promise<MediaLibrarySettings> {
+  const payload = await request<{ data: MediaLibrarySettings }>('/api/media-settings', { method: 'PUT', body: JSON.stringify(input) });
+  return payload.data;
+}
+
+export async function testMediaSettings(input: MediaLibraryInput): Promise<void> {
+  await request<{ data: { ok: boolean } }>('/api/media-settings/test', { method: 'POST', body: JSON.stringify(input) });
 }
 
 export async function getAiWorkspace(categoryId: string): Promise<AiWorkspace> {
@@ -161,6 +175,20 @@ export async function getAdPool(categoryId: string): Promise<{ data: AdPost[]; p
 export async function saveAdPool(categoryId: string, input: { enabled?: boolean; intervalHours?: number }): Promise<AdPoolSettings> {
   const payload = await request<{ data: AdPoolSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-pool`, { method: 'PATCH', body: JSON.stringify(input) });
   return payload.data;
+}
+
+export async function uploadAdImage(categoryId: string, file: File): Promise<string> {
+  const body = new FormData();
+  body.set('file', file);
+  const response = await fetch(`/api/categories/${encodeURIComponent(categoryId)}/ads/images`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'x-tenant-id': activeTenantId },
+    body,
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error((payload as { message?: string }).message ?? '图片上传失败');
+  return (payload as { data: { imageUrl: string } }).data.imageUrl;
 }
 
 export async function createAdPost(categoryId: string, input: { name?: string; content: string; imageUrl: string; buttons: Array<{ label: string; url: string }> }): Promise<AdPost> {
@@ -260,4 +288,55 @@ export async function promoteChannelAdmin(categoryId: string, channelId: string,
     method: 'POST',
     body: JSON.stringify({ userId, permissions }),
   });
+}
+
+export async function getChannelCleanup(categoryId: string): Promise<ChannelCleanupSettings> {
+  const payload = await request<{ data: ChannelCleanupSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup`);
+  return payload.data;
+}
+
+export async function saveChannelCleanupMode(categoryId: string, mode: AdCleanupMode): Promise<ChannelCleanupSettings> {
+  const payload = await request<{ data: ChannelCleanupSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup`, {
+    method: 'PUT',
+    body: JSON.stringify({ mode }),
+  });
+  return payload.data;
+}
+
+export async function reconnectChannelCleanup(categoryId: string): Promise<ChannelCleanupSettings> {
+  const payload = await request<{ data: ChannelCleanupSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup/webhook`, { method: 'POST' });
+  return payload.data;
+}
+
+export async function saveCleanupLogRetention(categoryId: string, retentionDays: number): Promise<ChannelCleanupSettings> {
+  const payload = await request<{ data: ChannelCleanupSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup/logs`, {
+    method: 'PUT',
+    body: JSON.stringify({ retentionDays }),
+  });
+  return payload.data;
+}
+
+export async function clearChannelCleanupLogs(categoryId: string): Promise<ChannelCleanupSettings> {
+  const payload = await request<{ data: ChannelCleanupSettings }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup/logs`, { method: 'DELETE' });
+  return payload.data;
+}
+
+export async function createAdBlockRule(categoryId: string, input: { matchType: AdBlockMatchType; pattern: string }): Promise<AdBlockRule> {
+  const payload = await request<{ data: AdBlockRule }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup/rules`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return payload.data;
+}
+
+export async function updateAdBlockRule(categoryId: string, ruleId: string, input: { enabled?: boolean }): Promise<AdBlockRule> {
+  const payload = await request<{ data: AdBlockRule }>(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup/rules/${encodeURIComponent(ruleId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+  return payload.data;
+}
+
+export async function deleteAdBlockRule(categoryId: string, ruleId: string): Promise<void> {
+  await request(`/api/categories/${encodeURIComponent(categoryId)}/ad-cleanup/rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
 }

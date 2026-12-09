@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, App, Avatar, Breadcrumb, Button, Card, Checkbox, Col, Empty, Form, Input, List, Modal, Pagination, Popconfirm, Row, Select, Space, Spin, Table, Tag, Typography } from 'antd';
+import { Alert, App, Avatar, Breadcrumb, Button, Card, Checkbox, Col, Empty, Form, Input, InputNumber, List, Modal, Pagination, Popconfirm, Row, Select, Space, Spin, Switch, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { BookOutlined, CheckCircleOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileSearchOutlined, NotificationOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, SendOutlined, TeamOutlined, ThunderboltOutlined, UserAddOutlined } from '@ant-design/icons';
+import { BookOutlined, CheckCircleOutlined, ClockCircleOutlined, DeleteOutlined, EditOutlined, FileSearchOutlined, PlusOutlined, ReloadOutlined, SearchOutlined, SendOutlined, TeamOutlined, ThunderboltOutlined, UserAddOutlined } from '@ant-design/icons';
 import { deleteComposedPost, describePublishResult, getAiWorkspace, getComposedPosts, promoteChannelAdmin, publishComposedPost, saveResource } from '../api';
 import type { AiWorkspace, Bot, ButtonTemplate, Category, Channel, ChannelAdminPermissions, ComposedPost, PublishSchedule, ResourceStatus, ResourceType } from '../types';
 import { contentFormatLabel } from '../contentPrompt';
 import AdPoolPanel from './AdPoolPanel';
 import AiProductionPanel from './AiProductionPanel';
+import { ChannelCleanupPanel } from './ChannelCleanupPanel';
 import { previewTemplateButtons, resourceList, resourceMeta, resourceSummary, statusTag } from './categoryDisplay';
 import { TelegramButtonGrid } from './TelegramButtonGrid';
 
@@ -219,7 +220,6 @@ function ResourcePreview({
 
 export function PrimaryCategoryWorkspace({
   category,
-  secondaryItems,
   primaryCategories,
   childrenOf,
   onSelectCategory,
@@ -227,37 +227,8 @@ export function PrimaryCategoryWorkspace({
   onEditCategory,
   onDeleteCategory,
   onEditResource,
-}: SharedProps & { secondaryItems: Category[]; childrenOf: (id: string) => Category[] }) {
-  const childColumns: ColumnsType<Category> = [
-    {
-      title: '二级分类',
-      key: 'name',
-      render: (_, item) => (
-        <div className="category-cell">
-          <span className="category-dot" style={{ background: item.color }} />
-          <div>
-            <Text strong>{item.name}</Text>
-            <div className="muted">{item.description || contentFormatLabel(item.contentFormat)}</div>
-          </div>
-        </div>
-      ),
-    },
-    { title: '频道', key: 'channels', width: 110, render: (_, item) => <Text>{item.channels.length} 个</Text> },
-    { title: '状态', key: 'status', width: 110, render: (_, item) => statusTag(item.status) },
-    {
-      title: '',
-      key: 'actions',
-      width: 210,
-      render: (_, item) => (
-        <Space onClick={(event) => event.stopPropagation()}>
-          <Button type="link" size="small" onClick={() => onSelectCategory(item.id)}>进入</Button>
-          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => onEditCategory(item)}>编辑</Button>
-          <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => onDeleteCategory(item)}>删除</Button>
-        </Space>
-      ),
-    },
-  ];
-
+  onPreviewPost,
+}: SharedProps & { childrenOf: (id: string) => Category[]; onPreviewPost: (post: ComposedPost | null) => void }) {
   return (
     <div className="category-workspace">
       <Breadcrumb
@@ -274,7 +245,7 @@ export function PrimaryCategoryWorkspace({
             <Title level={4}>{category.name}</Title>
             {statusTag(category.status)}
           </Space>
-          <div className="workspace-caption">一级分类 · 配置机器人、按钮模板，以及所有二级共用的内容策略</div>
+          <div className="workspace-caption">一级分类 · 配置机器人、按钮模板，以及所有二级共用的广告池</div>
         </div>
         <Space wrap>
           <Select
@@ -307,25 +278,9 @@ export function PrimaryCategoryWorkspace({
           </Col>
         ))}
       </Row>
-      <Card
-        className="workspace-panel"
-        title="二级分类"
-        extra={<Button type="link" icon={<PlusOutlined />} onClick={() => onEditCategory(undefined, category.id)}>新增</Button>}
-      >
-        {secondaryItems.length === 0 ? (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有二级分类。二级分类用来管理频道和内容生产。">
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => onEditCategory(undefined, category.id)}>新增二级分类</Button>
-          </Empty>
-        ) : (
-          <Table
-            className="clickable-rows"
-            rowKey="id"
-            columns={childColumns}
-            dataSource={secondaryItems}
-            pagination={false}
-            onRow={(item) => ({ onClick: () => onSelectCategory(item.id) })}
-          />
-        )}
+      <ChannelCleanupPanel categoryId={category.id} library />
+      <Card className="workspace-panel" title="广告池">
+        <AdPoolPanel category={category} onPreview={onPreviewPost} />
       </Card>
     </div>
   );
@@ -340,6 +295,35 @@ function landingView(workspace: AiWorkspace, channelCount: number): SecondaryVie
   const hasPending = [...workspace.titles, ...workspace.articles, ...workspace.thumbnails].some((item) => item.status === 'QUEUED' || item.status === 'RUNNING');
   if (!hasTitles || !hasArticles || !hasThumbs || hasPending) return 'produce';
   return channelCount === 0 ? 'channels' : 'posts';
+}
+
+function ChannelPushTtl({ channel, saving, onCommit }: { channel: Channel; saving: boolean; onCommit: (channel: Channel, minutes: number | null) => void }) {
+  const draft = useRef<number | null>(channel.pushTtlMinutes);
+  const [value, setValue] = useState<number | null>(channel.pushTtlMinutes);
+  useEffect(() => {
+    draft.current = channel.pushTtlMinutes;
+    setValue(channel.pushTtlMinutes);
+  }, [channel.id, channel.pushTtlMinutes]);
+  return (
+    <Space size={6} className="channel-push-ttl">
+      <InputNumber
+        min={1}
+        max={1440}
+        precision={0}
+        value={value}
+        placeholder="关闭"
+        disabled={saving}
+        onChange={(next) => {
+          const parsed = typeof next === 'number' ? next : null;
+          draft.current = parsed;
+          setValue(parsed);
+        }}
+        onBlur={() => onCommit(channel, draft.current)}
+        onPressEnter={() => onCommit(channel, draft.current)}
+      />
+      <Text type="secondary">分钟后自毁</Text>
+    </Space>
+  );
 }
 
 function scheduleSummary(schedule?: PublishSchedule | null) {
@@ -379,13 +363,16 @@ export function SecondaryCategoryWorkspace({
   const [postPageSize, setPostPageSize] = useState(10);
   const [postTotal, setPostTotal] = useState(0);
   const [postSendStatus, setPostSendStatus] = useState<'pending' | 'sent'>('pending');
-  const [postLibraryTab, setPostLibraryTab] = useState<'pending' | 'sent' | 'ads'>('pending');
+  const [postLibraryTab, setPostLibraryTab] = useState<'pending' | 'sent'>('pending');
   const [postCounts, setPostCounts] = useState({ pending: 0, sent: 0 });
   const [postSchedule, setPostSchedule] = useState<PublishSchedule>();
   const [publishingId, setPublishingId] = useState<string>();
   const [channelCollectionStatus, setChannelCollectionStatus] = useState<'collected' | 'uncollected'>('collected');
   const [channelFilters, setChannelFilters] = useState<{ name: string; identity: string; accountKey: string; status: ResourceStatus | 'ALL' }>({ name: '', identity: '', accountKey: '', status: 'ALL' });
   const [channelSavingId, setChannelSavingId] = useState<string>();
+  const [cleanupSavingId, setCleanupSavingId] = useState<string>();
+  const [replaceSavingId, setReplaceSavingId] = useState<string>();
+  const [ttlSavingId, setTtlSavingId] = useState<string>();
   const [channelAdminTarget, setChannelAdminTarget] = useState<Channel>();
   const [channelAdminSaving, setChannelAdminSaving] = useState(false);
   const [channelAdminForm] = Form.useForm<ChannelAdminFormValues>();
@@ -505,11 +492,52 @@ export function SecondaryCategoryWorkspace({
     try {
       await saveResource<Channel>(category.id, 'channels', { isCollected }, channel.id);
       await onProductionChanged();
-      message.success(isCollected ? '频道已收录，仅接收广告池帖子' : '频道已移至未收录，仅接收普通帖子');
+      message.success(isCollected ? '频道已收录，接收一级分类广告池的帖子' : '频道已移至未收录，仅接收普通帖子');
     } catch (error) {
       message.error(error instanceof Error ? error.message : '收录状态更新失败');
     } finally {
       setChannelSavingId(undefined);
+    }
+  }
+
+  async function setChannelCleanup(channel: Channel, adCleanupEnabled: boolean) {
+    setCleanupSavingId(channel.id);
+    try {
+      await saveResource<Channel>(category.id, 'channels', { adCleanupEnabled }, channel.id);
+      await onProductionChanged();
+      message.success(adCleanupEnabled ? '已开启该频道的广告清理' : '已关闭该频道的广告清理');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '广告清理开关更新失败');
+    } finally {
+      setCleanupSavingId(undefined);
+    }
+  }
+
+  async function setReplacePreviousPush(channel: Channel, replacePreviousPush: boolean) {
+    setReplaceSavingId(channel.id);
+    try {
+      await saveResource<Channel>(category.id, 'channels', { replacePreviousPush }, channel.id);
+      await onProductionChanged();
+      message.success(replacePreviousPush ? '下次推送广告时会删除上一条' : '已关闭自动删除上一条推送');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '推送删除开关更新失败');
+    } finally {
+      setReplaceSavingId(undefined);
+    }
+  }
+
+  async function setPushTtl(channel: Channel, minutes: number | null) {
+    const next = typeof minutes === 'number' && minutes >= 1 ? Math.min(1440, Math.round(minutes)) : null;
+    if (next === (channel.pushTtlMinutes ?? null)) return;
+    setTtlSavingId(channel.id);
+    try {
+      await saveResource<Channel>(category.id, 'channels', { pushTtlMinutes: next }, channel.id);
+      await onProductionChanged();
+      message.success(next ? `新推送的广告将在 ${next} 分钟后删除` : '已关闭推送自毁');
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '推送自毁时间更新失败');
+    } finally {
+      setTtlSavingId(undefined);
     }
   }
 
@@ -557,7 +585,6 @@ export function SecondaryCategoryWorkspace({
       && (channelFilters.status === 'ALL' || item.status === channelFilters.status);
   });
   const hasChannelFilters = Boolean(channelFilters.name.trim() || channelFilters.identity.trim() || channelFilters.accountKey.trim() || channelFilters.status !== 'ALL');
-  const adTargetCount = category.channels.filter((item) => item.isCollected && item.status === 'ACTIVE').length;
   const postTargetCount = category.channels.filter((item) => !item.isCollected && item.status === 'ACTIVE').length;
 
   const channelColumns: ColumnsType<Channel> = [
@@ -581,6 +608,27 @@ export function SecondaryCategoryWorkspace({
       render: (_, item) => <Text type="secondary">{item.username ? `@${item.username.replace(/^@/, '')}` : item.chatId}</Text>,
     },
     { title: '状态', key: 'status', width: 110, render: (_, item) => statusTag(item.status) },
+    ...(channelCollectionStatus === 'collected' ? [{
+      title: '广告清理',
+      key: 'cleanup',
+      width: 110,
+      render: (_: unknown, item: Channel) => (
+        <Switch checked={item.adCleanupEnabled} checkedChildren="开" unCheckedChildren="关" loading={cleanupSavingId === item.id} onChange={(checked) => void setChannelCleanup(item, checked)} />
+      ),
+    }, {
+      title: <Tooltip title="只作用于广告池推送到这个频道的消息。开启删上一条后，下次推送新广告前会先删掉最近一条。分钟数是新广告的保留时间，留空表示不自毁。">推送处理</Tooltip>,
+      key: 'pushLifetime',
+      width: 230,
+      render: (_: unknown, item: Channel) => (
+        <div className="channel-push-controls">
+          <Space size={8}>
+            <Switch checked={item.replacePreviousPush} checkedChildren="开" unCheckedChildren="关" loading={replaceSavingId === item.id} onChange={(checked) => void setReplacePreviousPush(item, checked)} />
+            <Text>删上一条</Text>
+          </Space>
+          <ChannelPushTtl channel={item} saving={ttlSavingId === item.id} onCommit={(target, minutes) => void setPushTtl(target, minutes)} />
+        </div>
+      ),
+    }] : []),
     {
       title: '',
       key: 'actions',
@@ -588,7 +636,7 @@ export function SecondaryCategoryWorkspace({
       render: (_, item) => (
         <Space size={0} wrap={false}>
           {item.isCollected ? (
-            <Popconfirm title="将频道移至未收录？" description="此频道将接收普通帖子，并停止接收广告池推送。" okText="移至未收录" cancelText="取消" onConfirm={() => void setChannelCollected(item, false)}>
+            <Popconfirm title="将频道移至未收录？" description="此频道将接收普通帖子，并停止接收一级分类的广告池推送。" okText="移至未收录" cancelText="取消" onConfirm={() => void setChannelCollected(item, false)}>
               <Button type="link" size="small" icon={<ClockCircleOutlined />} loading={channelSavingId === item.id}>取消收录</Button>
             </Popconfirm>
           ) : (
@@ -673,9 +721,7 @@ export function SecondaryCategoryWorkspace({
           {view !== 'produce' && (
             <div className="workspace-delivery">
               <div className="publish-summary">
-                {view === 'posts' && postLibraryTab === 'ads'
-                  ? `广告帖仅发到本分类 ${adTargetCount} 个已收录且启用的频道，使用每条广告自己的按钮。`
-                  : `普通帖子每轮为全部未收录且启用的频道各分配 1 条未发送帖子 · ${postTargetCount} 个目标频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
+                {`普通帖子每轮为全部未收录且启用的频道各分配 1 条未发送帖子 · ${postTargetCount} 个目标频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
               </div>
               <Card className="workspace-panel workspace-main-panel workspace-delivery-panel" bordered={false}>
                 {view === 'posts' && (
@@ -687,13 +733,7 @@ export function SecondaryCategoryWorkspace({
                       <button type="button" role="tab" aria-selected={postLibraryTab === 'sent'} className={postLibraryTab === 'sent' ? 'active' : ''} onClick={() => switchPostStatus('sent')}>
                         <CheckCircleOutlined />已发送<span className="posts-status-count">{postCounts.sent}</span>
                       </button>
-                      <button type="button" role="tab" aria-selected={postLibraryTab === 'ads'} className={postLibraryTab === 'ads' ? 'active' : ''} onClick={() => setPostLibraryTab('ads')}>
-                        <NotificationOutlined />广告池
-                      </button>
                     </div>
-                    {postLibraryTab === 'ads' ? (
-                      <AdPoolPanel category={category} onPreview={onPreviewPost} refreshToken={postsTick} />
-                    ) : (
                     <>
                     {hasPosts && postTargetCount === 0 && (
                       <Alert type="warning" showIcon className="workspace-alert" message="没有未收录且启用的频道，无法发布普通帖子。" action={<Button size="small" onClick={() => setView('channels')}>查看频道</Button>} />
@@ -747,7 +787,6 @@ export function SecondaryCategoryWorkspace({
                     />
                     {postTotal > 0 && <Pagination style={{ marginTop: 16, textAlign: 'right' }} current={postPage} pageSize={postPageSize} total={postTotal} showSizeChanger pageSizeOptions={[10, 20, 50]} showTotal={(total) => `共 ${total} 篇`} onChange={(page, pageSize) => void loadPosts(page, pageSize)} />}
                     </>
-                    )}
                   </>
                 )}
                 {view === 'channels' && (
@@ -763,6 +802,7 @@ export function SecondaryCategoryWorkspace({
                     {hasPosts && category.channels.length === 0 && (
                       <Alert type="warning" showIcon className="workspace-alert" message="已有帖子，但还没有绑定频道，无法发布。" />
                     )}
+                    {channelCollectionStatus === 'collected' && <ChannelCleanupPanel categoryId={category.id} parentName={parent.name} onOpenLibrary={() => onSelectCategory(parent.id)} />}
                     <div className="channel-filter-bar">
                       <Input allowClear prefix={<SearchOutlined />} placeholder="搜索名称" value={channelFilters.name} onChange={(event) => setChannelFilters((current) => ({ ...current, name: event.target.value }))} />
                       <Input allowClear prefix={<SearchOutlined />} placeholder="搜索标识" value={channelFilters.identity} onChange={(event) => setChannelFilters((current) => ({ ...current, identity: event.target.value }))} />
@@ -781,7 +821,7 @@ export function SecondaryCategoryWorkspace({
                           ? <Button onClick={() => setChannelCollectionStatus('uncollected')}>查看未收录频道</Button>
                           : <Button type="primary" icon={<PlusOutlined />} onClick={() => onEditResource(category, 'channels')}>添加频道</Button>}
                       </Empty>
-                    ) : <Table rowKey="id" columns={channelColumns} dataSource={visibleChannels} pagination={false} scroll={{ x: 950 }} />}
+                    ) : <Table rowKey="id" columns={channelColumns} dataSource={visibleChannels} pagination={false} scroll={{ x: 1290 }} />}
                   </>
                 )}
               </Card>

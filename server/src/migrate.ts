@@ -8,6 +8,15 @@ const migrations = [
   { id: '0004_split_ai_credentials', file: '0004_split_ai_credentials.sql' },
   { id: '0005_ai_provider_adapters', file: '0005_ai_provider_adapters.sql' },
   { id: '0006_ad_rotation', file: '0006_ad_rotation.sql' },
+  { id: '0007_channel_ad_cleanup', file: '0007_channel_ad_cleanup.sql' },
+  { id: '0008_split_ai_keys', file: '0008_split_ai_keys.sql' },
+  { id: '0009_auth_login_guard', file: '0009_auth_login_guard.sql' },
+  { id: '0010_parent_cleanup_rules', file: '0010_parent_cleanup_rules.sql' },
+  { id: '0011_parent_ad_pool', file: '0011_parent_ad_pool.sql' },
+  { id: '0012_media_library', file: '0012_media_library.sql' },
+  { id: '0013_cleanup_log_retention', file: '0013_cleanup_log_retention.sql' },
+  { id: '0014_cleanup_log_retry', file: '0014_cleanup_log_retry.sql' },
+  { id: '0015_channel_push_lifetime', file: '0015_channel_push_lifetime.sql' },
 ];
 const client = await pool.connect();
 

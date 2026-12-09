@@ -31,6 +31,9 @@ export interface Channel {
   chatId: string;
   accountKey: string | null;
   isCollected: boolean;
+  adCleanupEnabled: boolean;
+  replacePreviousPush: boolean;
+  pushTtlMinutes: number | null;
   status: ResourceStatus;
   updatedAt: string;
 }
@@ -109,10 +112,36 @@ export interface UiTheme {
   sidebarAccent: string;
 }
 
+export interface MediaLibrarySettings {
+  configured: boolean;
+  enabled: boolean;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyHint: string;
+  secretHint: string;
+  publicBaseUrl: string;
+  forcePathStyle: boolean;
+  updatedAt: string | null;
+}
+
+export interface MediaLibraryInput {
+  enabled: boolean;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  publicBaseUrl?: string;
+  forcePathStyle: boolean;
+}
+
 export interface AiSettings {
   thumbnailWidth: number;
   thumbnailHeight: number;
   hasApiKey: boolean;
+  hasTextKey: boolean;
+  hasImageKey: boolean;
   updatedAt?: string;
   keys: AiApiKey[];
   summary: {
@@ -124,19 +153,17 @@ export interface AiSettings {
   };
 }
 
+export type AiKeyKind = 'TEXT' | 'IMAGE';
 export type AiTextProtocol = 'OPENAI_CHAT' | 'ANTHROPIC_MESSAGES' | 'GOOGLE_GEMINI';
 export type AiImageProtocol = 'OPENAI_IMAGES' | 'GOOGLE_GEMINI' | 'ALIYUN_DASHSCOPE';
 
 export interface AiApiKey {
   id: string;
-  textProtocol: AiTextProtocol;
-  textModel: string;
-  textApiUrl: string;
-  textKeyHint: string;
-  imageProtocol: AiImageProtocol;
-  imageModel: string;
-  imageApiUrl: string;
-  imageKeyHint: string;
+  kind: AiKeyKind;
+  protocol: AiTextProtocol | AiImageProtocol;
+  model: string;
+  apiUrl: string;
+  keyHint: string;
   maxConcurrency: number;
   runningCount: number;
   availableConcurrency: number;
@@ -232,6 +259,39 @@ export interface AdPoolSettings {
   intervalHours: number;
   lastPublishedAt: string | null;
   nextEligibleAt: string | null;
+}
+
+export type AdCleanupMode = 'OFF' | 'OBSERVE' | 'DELETE';
+export type AdBlockMatchType = 'BUTTON_URL' | 'KEYWORD' | 'AUTHOR_SIGNATURE' | 'FULL_TEXT';
+
+export interface AdBlockRule {
+  id: string;
+  categoryId: string;
+  matchType: AdBlockMatchType;
+  pattern: string;
+  enabled: boolean;
+  updatedAt: string;
+}
+
+export interface ChannelCleanupLog {
+  id: string;
+  channelId: string;
+  channelName: string;
+  chatId: string;
+  messageId: string;
+  action: 'OBSERVED' | 'DELETED' | 'FAILED' | 'PENDING';
+  reason: string;
+  snippet: string | null;
+  createdAt: string;
+}
+
+export interface ChannelCleanupSettings {
+  mode: AdCleanupMode;
+  webhookReady: boolean;
+  webhookMessage: string | null;
+  logRetentionDays: number;
+  rules: AdBlockRule[];
+  logs: ChannelCleanupLog[];
 }
 
 export interface PublishSchedule {

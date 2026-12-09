@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button, Card, Col, Form, Input, InputNumber, Modal, Popconfirm, Row, Select, Space, Statistic, Switch, Table, Tag, Typography } from 'antd';
 import { EditOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons';
-import type { AiApiKey, AiImageProtocol, AiSettings, AiTextProtocol, UiTheme } from '../types';
+import type { AiApiKey, AiImageProtocol, AiKeyKind, AiSettings, AiTextProtocol, MediaLibraryInput, MediaLibrarySettings, UiTheme } from '../types';
 import { uiThemePresets } from '../uiTheme';
 
 const { Text, Title } = Typography;
@@ -10,16 +10,31 @@ const hexPattern = /^#[0-9a-fA-F]{6}$/;
 type AppearanceValues = UiTheme;
 type AiValues = { thumbnailWidth: number; thumbnailHeight: number };
 type AiKeyValues = {
-  textProtocol: AiTextProtocol;
-  textModel: string;
-  textApiUrl: string;
-  textApiKey?: string;
-  imageProtocol: AiImageProtocol;
-  imageModel: string;
-  imageApiUrl: string;
-  imageApiKey?: string;
+  protocol: AiTextProtocol | AiImageProtocol;
+  model: string;
+  apiUrl: string;
+  apiKey?: string;
   maxConcurrency: number;
   status: 'ACTIVE' | 'INACTIVE';
+};
+
+type AiKeyWrite = {
+  kind: AiKeyKind;
+  protocol: AiApiKey['protocol'];
+  model: string;
+  apiUrl: string;
+  apiKey: string;
+  maxConcurrency: number;
+  status: 'ACTIVE' | 'INACTIVE';
+};
+
+type AiKeyPatch = {
+  protocol?: AiApiKey['protocol'];
+  model?: string;
+  apiUrl?: string;
+  apiKey?: string;
+  maxConcurrency?: number;
+  status?: 'ACTIVE' | 'INACTIVE';
 };
 
 const textProtocolOptions: Array<{ value: AiTextProtocol; label: string }> = [
@@ -50,15 +65,22 @@ function imageEndpointHint(protocol: AiImageProtocol) {
 type Props = {
   canEditAppearance: boolean;
   canEditAi: boolean;
+  canEditMedia: boolean;
   theme: UiTheme;
   aiSettings?: AiSettings;
+  mediaSettings?: MediaLibrarySettings;
   aiLoading?: boolean;
+  mediaLoading?: boolean;
   appearanceSaving?: boolean;
+  mediaSaving?: boolean;
+  mediaTesting?: boolean;
   onThemeChange: (theme: UiTheme) => void;
   onSaveAppearance: (theme: UiTheme) => void;
   onSaveAi: (values: AiValues) => void;
-  onCreateAiKey: (values: { textProtocol: AiTextProtocol; textModel: string; textApiUrl: string; textApiKey: string; imageProtocol: AiImageProtocol; imageModel: string; imageApiUrl: string; imageApiKey: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
-  onUpdateAiKey: (keyId: string, values: { textProtocol?: AiTextProtocol; textModel?: string; textApiUrl?: string; textApiKey?: string; imageProtocol?: AiImageProtocol; imageModel?: string; imageApiUrl?: string; imageApiKey?: string; maxConcurrency: number; status: 'ACTIVE' | 'INACTIVE' }) => Promise<void>;
+  onSaveMedia: (values: MediaLibraryInput) => Promise<void>;
+  onTestMedia: (values: MediaLibraryInput) => Promise<void>;
+  onCreateAiKey: (values: AiKeyWrite) => Promise<void>;
+  onUpdateAiKey: (keyId: string, values: AiKeyPatch) => Promise<void>;
   onDeleteAiKey: (keyId: string) => Promise<void>;
 };
 
@@ -104,25 +126,33 @@ function readTheme(values: Partial<AppearanceValues>, fallback: UiTheme): UiThem
 export default function SystemSettingsPanel({
   canEditAppearance,
   canEditAi,
+  canEditMedia,
   theme,
   aiSettings,
+  mediaSettings,
   aiLoading,
+  mediaLoading,
   appearanceSaving,
+  mediaSaving,
+  mediaTesting,
   onThemeChange,
   onSaveAppearance,
   onSaveAi,
+  onSaveMedia,
+  onTestMedia,
   onCreateAiKey,
   onUpdateAiKey,
   onDeleteAiKey,
 }: Props) {
   const [appearanceForm] = Form.useForm<AppearanceValues>();
   const [aiForm] = Form.useForm<AiValues>();
+  const [mediaForm] = Form.useForm<MediaLibraryInput>();
   const [keyForm] = Form.useForm<AiKeyValues>();
   const [editingKey, setEditingKey] = useState<AiApiKey | null>(null);
+  const [editorKind, setEditorKind] = useState<AiKeyKind>('TEXT');
   const [keyModalOpen, setKeyModalOpen] = useState(false);
   const [keySaving, setKeySaving] = useState(false);
-  const textProtocol = Form.useWatch('textProtocol', keyForm) ?? 'OPENAI_CHAT';
-  const imageProtocol = Form.useWatch('imageProtocol', keyForm) ?? 'OPENAI_IMAGES';
+  const protocol = Form.useWatch('protocol', keyForm) ?? (editorKind === 'IMAGE' ? 'OPENAI_IMAGES' : 'OPENAI_CHAT');
 
   useEffect(() => {
     if (!aiSettings) return;
@@ -132,18 +162,28 @@ export default function SystemSettingsPanel({
     });
   }, [aiForm, aiSettings]);
 
-  function openKeyEditor(key?: AiApiKey) {
+  useEffect(() => {
+    mediaForm.setFieldsValue({
+      enabled: mediaSettings?.enabled ?? false,
+      endpoint: mediaSettings?.endpoint ?? '',
+      region: mediaSettings?.region || 'auto',
+      bucket: mediaSettings?.bucket ?? '',
+      accessKeyId: '',
+      secretAccessKey: '',
+      publicBaseUrl: mediaSettings?.publicBaseUrl ?? '',
+      forcePathStyle: mediaSettings?.forcePathStyle ?? false,
+    });
+  }, [mediaForm, mediaSettings]);
+
+  function openKeyEditor(kind: AiKeyKind, key?: AiApiKey) {
+    setEditorKind(kind);
     setEditingKey(key ?? null);
     keyForm.resetFields();
     keyForm.setFieldsValue({
-      textProtocol: key?.textProtocol ?? 'OPENAI_CHAT',
-      textModel: key?.textModel ?? '',
-      textApiUrl: key?.textApiUrl ?? '',
-      textApiKey: undefined,
-      imageProtocol: key?.imageProtocol ?? 'OPENAI_IMAGES',
-      imageModel: key?.imageModel ?? '',
-      imageApiUrl: key?.imageApiUrl ?? '',
-      imageApiKey: undefined,
+      protocol: key?.protocol ?? (kind === 'IMAGE' ? 'OPENAI_IMAGES' : 'OPENAI_CHAT'),
+      model: key?.model ?? '',
+      apiUrl: key?.apiUrl ?? '',
+      apiKey: undefined,
       maxConcurrency: key?.maxConcurrency ?? 1,
       status: key?.status ?? 'ACTIVE',
     });
@@ -152,27 +192,76 @@ export default function SystemSettingsPanel({
 
   async function submitKey() {
     const values = await keyForm.validateFields();
-    if (!editingKey && (!values.textApiKey || !values.imageApiKey)) return;
+    if (!editingKey && !values.apiKey) return;
     setKeySaving(true);
     try {
-      if (editingKey) await onUpdateAiKey(editingKey.id, values);
-      else await onCreateAiKey({
-        textProtocol: values.textProtocol,
-        textModel: values.textModel,
-        textApiUrl: values.textApiUrl,
-        textApiKey: values.textApiKey!,
-        imageProtocol: values.imageProtocol,
-        imageModel: values.imageModel,
-        imageApiUrl: values.imageApiUrl,
-        imageApiKey: values.imageApiKey!,
-        maxConcurrency: values.maxConcurrency,
-        status: values.status,
-      });
+      if (editingKey) {
+        await onUpdateAiKey(editingKey.id, {
+          protocol: values.protocol,
+          model: values.model,
+          apiUrl: values.apiUrl,
+          apiKey: values.apiKey || undefined,
+          maxConcurrency: values.maxConcurrency,
+          status: values.status,
+        });
+      } else {
+        await onCreateAiKey({
+          kind: editorKind,
+          protocol: values.protocol,
+          model: values.model,
+          apiUrl: values.apiUrl,
+          apiKey: values.apiKey!,
+          maxConcurrency: values.maxConcurrency,
+          status: values.status,
+        });
+      }
       setKeyModalOpen(false);
     } finally {
       setKeySaving(false);
     }
   }
+
+  async function submitMedia(values: MediaLibraryInput) {
+    await onSaveMedia({
+      ...values,
+      accessKeyId: values.accessKeyId?.trim() || undefined,
+      secretAccessKey: values.secretAccessKey?.trim() || undefined,
+      publicBaseUrl: values.publicBaseUrl?.trim() || '',
+      region: values.region?.trim() || 'auto',
+    });
+  }
+
+  async function testMedia() {
+    const values = await mediaForm.validateFields();
+    await onTestMedia({
+      ...values,
+      accessKeyId: values.accessKeyId?.trim() || undefined,
+      secretAccessKey: values.secretAccessKey?.trim() || undefined,
+      publicBaseUrl: values.publicBaseUrl?.trim() || '',
+      region: values.region?.trim() || 'auto',
+    });
+  }
+
+  const textKeys = (aiSettings?.keys ?? []).filter((key) => key.kind !== 'IMAGE');
+  const imageKeys = (aiSettings?.keys ?? []).filter((key) => key.kind === 'IMAGE');
+  function protocolName(kind: AiKeyKind, value: string) {
+    if (kind === 'IMAGE') return imageProtocolLabel[value as AiImageProtocol] ?? value;
+    return textProtocolLabel[value as AiTextProtocol] ?? value;
+  }
+  const keyColumns = (kind: AiKeyKind) => {
+    return [
+      { title: '协议', key: 'protocol', width: 180, render: (_: unknown, key: AiApiKey) => <Tag>{protocolName(kind, key.protocol)}</Tag> },
+      { title: '模型', dataIndex: 'model', key: 'model', width: 180, ellipsis: true },
+      { title: '完整接口地址', dataIndex: 'apiUrl', key: 'apiUrl', ellipsis: true },
+      { title: 'API Key', dataIndex: 'keyHint', key: 'keyHint', width: 140 },
+      { title: '并发上限', dataIndex: 'maxConcurrency', key: 'maxConcurrency', width: 100 },
+      { title: '运行中', dataIndex: 'runningCount', key: 'runningCount', width: 90 },
+      { title: '剩余额度', dataIndex: 'availableConcurrency', key: 'availableConcurrency', width: 100 },
+      { title: '状态', dataIndex: 'status', key: 'status', width: 90, render: (status: AiApiKey['status']) => <Tag color={status === 'ACTIVE' ? 'success' : 'default'}>{status === 'ACTIVE' ? '启用' : '停用'}</Tag> },
+      { title: '接收任务', key: 'toggle', width: 100, render: (_: unknown, key: AiApiKey) => <Switch size="small" checked={key.status === 'ACTIVE'} disabled={!canEditAi} onChange={(checked) => void onUpdateAiKey(key.id, { status: checked ? 'ACTIVE' : 'INACTIVE' }).catch(() => undefined)} /> },
+      { title: '操作', key: 'actions', width: 110, render: (_: unknown, key: AiApiKey) => <Space size={0}><Button type="text" icon={<EditOutlined />} disabled={!canEditAi} onClick={() => openKeyEditor(kind, key)} /><Popconfirm title={kind === 'IMAGE' ? '删除这个图片接口？' : '删除这个文本接口？'} description={key.runningCount > 0 ? '该接口仍有运行任务，暂时不能删除。' : '删除后不可恢复，历史任务仍保留脱敏记录。'} okText="删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={key.runningCount > 0} onConfirm={() => onDeleteAiKey(key.id).catch(() => undefined)}><Button type="text" danger icon={<DeleteOutlined />} disabled={!canEditAi || key.runningCount > 0} /></Popconfirm></Space> },
+    ];
+  };
 
   return (
     <div className="system-settings">
@@ -238,13 +327,76 @@ export default function SystemSettingsPanel({
           {!canEditAppearance && <Text type="secondary">只有总控账号可以修改系统外观。</Text>}
         </Form>
       </Card>
+      <Card className="workspace-card" bordered={false} loading={mediaLoading}>
+        <div className="table-heading">
+          <div>
+            <Title level={5}>图库 · Cloudflare R2</Title>
+            <Text type="secondary">所有用户共用这一套连接。启用后，各用户新生成的配图都写入同一个 R2 存储桶。</Text>
+          </div>
+          <Tag color={mediaSettings?.enabled ? 'success' : 'default'}>{mediaSettings?.enabled ? '已启用' : mediaSettings?.configured ? '已保存未启用' : '未配置'}</Tag>
+        </div>
+        <Form form={mediaForm} layout="vertical" className="system-settings-form" disabled={!canEditMedia} onFinish={(values) => void submitMedia(values)}>
+          <Form.Item name="enabled" label="启用图库" valuePropName="checked" extra="关闭后，所有用户改回使用服务器环境里的存储。">
+            <Switch checkedChildren="启用" unCheckedChildren="关闭" />
+          </Form.Item>
+          <Form.Item
+            name="endpoint"
+            label="R2 接口地址"
+            extra="填写 32 位 Cloudflare 账号 ID，或完整地址，例如 https://<account-id>.r2.cloudflarestorage.com。"
+            rules={[{
+              required: true,
+              validator: (_, value) => {
+                const text = String(value ?? '').trim();
+                if (/^[a-f0-9]{32}$/i.test(text) || /^https:\/\/[^/\s]+\/?$/i.test(text)) return Promise.resolve();
+                return Promise.reject(new Error('填写 32 位账号 ID，或 https 开头的 R2 接口地址'));
+              },
+            }]}
+          >
+            <Input placeholder="https://<account-id>.r2.cloudflarestorage.com" autoComplete="off" spellCheck={false} />
+          </Form.Item>
+          <Row gutter={16}>
+            <Col xs={24} md={8}>
+              <Form.Item name="region" label="区域" rules={[{ required: true, message: '请输入区域' }]}>
+                <Input placeholder="auto" autoComplete="off" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={16}>
+              <Form.Item name="bucket" label="存储桶" rules={[{ required: true, message: '请输入存储桶' }, { pattern: /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/, message: '使用 3 到 63 位小写字母、数字或连字符' }]}>
+                <Input placeholder="tg-media" autoComplete="off" spellCheck={false} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="accessKeyId" label="Access Key ID" extra={mediaSettings?.accessKeyHint ? `当前：${mediaSettings.accessKeyHint}；留空表示不更换` : undefined} rules={mediaSettings?.configured ? [] : [{ required: true, message: '请输入 Access Key ID' }]}>
+            <Input autoComplete="off" spellCheck={false} placeholder={mediaSettings?.configured ? '留空保持现有 Access Key' : '请输入 Access Key ID'} />
+          </Form.Item>
+          <Form.Item name="secretAccessKey" label="Secret Access Key" extra={mediaSettings?.secretHint ? `当前：${mediaSettings.secretHint}；留空表示不更换` : undefined} rules={mediaSettings?.configured ? [] : [{ required: true, message: '请输入 Secret Access Key' }]}>
+            <Input.Password autoComplete="new-password" placeholder={mediaSettings?.configured ? '留空保持现有 Secret' : '请输入 Secret Access Key'} />
+          </Form.Item>
+          <Form.Item name="publicBaseUrl" label="公开访问地址" extra="选填。自定义域名或 r2.dev 地址，供需要外链时使用。配图仍由系统从存储桶读取。" rules={[{ pattern: /^$|^https:\/\/[^/\s]+/i, message: '公开地址必须使用 https' }]}>
+            <Input placeholder="https://media.example.com" autoComplete="off" spellCheck={false} />
+          </Form.Item>
+          <Form.Item name="forcePathStyle" label="路径风格地址" valuePropName="checked" extra="Cloudflare R2 通常保持关闭。">
+            <Switch />
+          </Form.Item>
+          {canEditMedia && (
+            <Space>
+              <Button type="primary" htmlType="submit" loading={mediaSaving}>保存图库</Button>
+              <Button htmlType="button" loading={mediaTesting} onClick={() => void testMedia().catch(() => undefined)}>测试连接</Button>
+            </Space>
+          )}
+          {!canEditMedia && <Text type="secondary">只有总控账号可以修改图库。当前配置对所有用户生效。</Text>}
+        </Form>
+      </Card>
       <Card className="workspace-card" bordered={false} loading={aiLoading}>
         <div className="table-heading">
           <div>
             <Title level={5}>图片生成参数</Title>
             <Text type="secondary">模型与接口协议在每条 AI 接口配置中单独设置，这里只控制生成图片的目标比例。</Text>
           </div>
-          <Tag color={aiSettings?.hasApiKey ? 'success' : 'warning'}>{aiSettings?.hasApiKey ? '已有可用 Key' : '暂无可用 Key'}</Tag>
+          <Space>
+            <Tag color={aiSettings?.hasTextKey ? 'success' : 'warning'}>{aiSettings?.hasTextKey ? '文本接口已启用' : '未配置文本接口'}</Tag>
+            <Tag color={aiSettings?.hasImageKey ? 'success' : 'warning'}>{aiSettings?.hasImageKey ? '图片接口已启用' : '未配置图片接口'}</Tag>
+          </Space>
         </div>
         <Form form={aiForm} layout="vertical" className="system-settings-form" disabled={!canEditAi} onFinish={onSaveAi}>
             <Row gutter={16}>
@@ -271,79 +423,67 @@ export default function SystemSettingsPanel({
         <div className="table-heading">
           <div>
             <Title level={5}>AI 接口管理</Title>
-            <Text type="secondary">每条配置分别选择文本和图片协议，并设置各自的完整地址、模型与 Key；兼容协议可对接不同厂商。</Text>
+            <Text type="secondary">文本和图片分开保存。两边各自填写协议、地址、模型和密钥，并发互不影响，可以同时生成内容。</Text>
           </div>
-          {canEditAi && <Button type="primary" icon={<PlusOutlined />} onClick={() => openKeyEditor()}>新增接口</Button>}
         </div>
         <Row gutter={[16, 16]} className="ai-key-summary">
-          <Col xs={12} md={5}><Statistic title="Key 总数" value={aiSettings?.summary.totalKeys ?? 0} /></Col>
-          <Col xs={12} md={5}><Statistic title="已启用" value={aiSettings?.summary.activeKeys ?? 0} /></Col>
-          <Col xs={12} md={5}><Statistic title="总并发" value={aiSettings?.summary.totalConcurrency ?? 0} /></Col>
-          <Col xs={12} md={5}><Statistic title="运行中" value={aiSettings?.summary.runningCount ?? 0} /></Col>
-          <Col xs={12} md={4}><Statistic title="排队中" value={aiSettings?.summary.queuedCount ?? 0} /></Col>
+          <Col xs={12} md={6}><Statistic title="运行中" value={aiSettings?.summary.runningCount ?? 0} /></Col>
+          <Col xs={12} md={6}><Statistic title="排队中" value={aiSettings?.summary.queuedCount ?? 0} /></Col>
         </Row>
-        <Table<AiApiKey>
-          rowKey="id"
-          size="small"
-          pagination={false}
-          dataSource={aiSettings?.keys ?? []}
-          locale={{ emptyText: '还没有 AI 接口配置' }}
-          columns={[
-            { title: '文本协议 / 模型', key: 'textAdapter', width: 210, render: (_, key) => <div><Tag>{textProtocolLabel[key.textProtocol]}</Tag><div style={{ marginTop: 6 }}>{key.textModel}</div></div> },
-            { title: '文本完整接口地址', dataIndex: 'textApiUrl', key: 'textApiUrl', width: 300, ellipsis: true },
-            { title: '文本 API Key', dataIndex: 'textKeyHint', key: 'textKeyHint', width: 140 },
-            { title: '图片协议 / 模型', key: 'imageAdapter', width: 220, render: (_, key) => <div><Tag>{imageProtocolLabel[key.imageProtocol]}</Tag><div style={{ marginTop: 6 }}>{key.imageModel}</div></div> },
-            { title: '图片完整接口地址', dataIndex: 'imageApiUrl', key: 'imageApiUrl', width: 320, ellipsis: true },
-            { title: '图片 API Key', dataIndex: 'imageKeyHint', key: 'imageKeyHint', width: 140 },
-            { title: '并发上限', dataIndex: 'maxConcurrency', key: 'maxConcurrency', width: 110 },
-            { title: '运行中', dataIndex: 'runningCount', key: 'runningCount', width: 90 },
-            { title: '剩余额度', dataIndex: 'availableConcurrency', key: 'availableConcurrency', width: 100 },
-            { title: '状态', dataIndex: 'status', key: 'status', width: 100, render: (status: AiApiKey['status']) => <Tag color={status === 'ACTIVE' ? 'success' : 'default'}>{status === 'ACTIVE' ? '启用' : '停用'}</Tag> },
-            { title: '接收任务', key: 'toggle', width: 100, render: (_, key) => <Switch size="small" checked={key.status === 'ACTIVE'} disabled={!canEditAi} onChange={(checked) => void onUpdateAiKey(key.id, { maxConcurrency: key.maxConcurrency, status: checked ? 'ACTIVE' : 'INACTIVE' }).catch(() => undefined)} /> },
-            { title: '操作', key: 'actions', width: 120, render: (_, key) => <Space size={0}><Button type="text" icon={<EditOutlined />} disabled={!canEditAi} onClick={() => openKeyEditor(key)} /><Popconfirm title="删除这个 AI 接口？" description={key.runningCount > 0 ? '该接口仍有运行任务，暂时不能删除。' : '删除后不可恢复，历史任务仍保留脱敏记录。'} okText="删除" cancelText="取消" okButtonProps={{ danger: true }} disabled={key.runningCount > 0} onConfirm={() => onDeleteAiKey(key.id).catch(() => undefined)}><Button type="text" danger icon={<DeleteOutlined />} disabled={!canEditAi || key.runningCount > 0} /></Popconfirm></Space> },
-          ]}
-          scroll={{ x: 2050 }}
-        />
+        <div className="ai-key-section">
+          <div className="table-heading">
+            <div>
+              <Title level={5}>文本接口</Title>
+              <Text type="secondary">用于标题和正文。只填写文本模型的完整接口。</Text>
+            </div>
+            {canEditAi && <Button type="primary" icon={<PlusOutlined />} onClick={() => openKeyEditor('TEXT')}>新增文本接口</Button>}
+          </div>
+          <Table<AiApiKey>
+            rowKey="id"
+            size="small"
+            pagination={false}
+            dataSource={textKeys}
+            locale={{ emptyText: '还没有文本接口' }}
+            columns={keyColumns('TEXT')}
+            scroll={{ x: 1180 }}
+          />
+        </div>
+        <div className="ai-key-section">
+          <div className="table-heading">
+            <div>
+              <Title level={5}>图片接口</Title>
+              <Text type="secondary">用于配图。只填写图片模型的完整接口，可以和文本接口同时工作。</Text>
+            </div>
+            {canEditAi && <Button type="primary" icon={<PlusOutlined />} onClick={() => openKeyEditor('IMAGE')}>新增图片接口</Button>}
+          </div>
+          <Table<AiApiKey>
+            rowKey="id"
+            size="small"
+            pagination={false}
+            dataSource={imageKeys}
+            locale={{ emptyText: '还没有图片接口' }}
+            columns={keyColumns('IMAGE')}
+            scroll={{ x: 1180 }}
+          />
+        </div>
       </Card>
-      <Modal title={editingKey ? '编辑 AI 接口' : '新增 AI 接口'} width={720} open={keyModalOpen} okText="保存" cancelText="取消" confirmLoading={keySaving} onOk={() => void submitKey()} onCancel={() => setKeyModalOpen(false)} destroyOnHidden forceRender>
-        <Form form={keyForm} layout="vertical" initialValues={{ textProtocol: 'OPENAI_CHAT', imageProtocol: 'OPENAI_IMAGES', maxConcurrency: 1, status: 'ACTIVE' }}>
-          <Title level={5}>文本接口</Title>
-          <Row gutter={16}>
-            <Col xs={24} md={12}>
-              <Form.Item name="textProtocol" label="接口协议" rules={[{ required: true, message: '请选择文本接口协议' }]}>
-                <Select options={textProtocolOptions} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={12}>
-              <Form.Item name="textModel" label="文本模型" rules={[{ required: true, message: '请输入文本模型' }]}>
-                <Input placeholder={textProtocol === 'ANTHROPIC_MESSAGES' ? 'claude-sonnet-4-5' : textProtocol === 'GOOGLE_GEMINI' ? 'gemini-2.5-flash' : 'gpt-4.1-mini'} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Form.Item name="textApiUrl" label="文本完整接口地址" extra={textEndpointHint(textProtocol)} rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }, { pattern: /^https:\/\//, message: '接口地址必须使用 HTTPS' }]}>
-            <Input placeholder={textProtocol === 'ANTHROPIC_MESSAGES' ? 'https://api.anthropic.com/v1/messages' : textProtocol === 'GOOGLE_GEMINI' ? 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent' : 'https://api.openai.com/v1/chat/completions'} />
+      <Modal title={editingKey ? (editorKind === 'IMAGE' ? '编辑图片接口' : '编辑文本接口') : (editorKind === 'IMAGE' ? '新增图片接口' : '新增文本接口')} width={560} open={keyModalOpen} okText="保存" cancelText="取消" confirmLoading={keySaving} onOk={() => void submitKey()} onCancel={() => setKeyModalOpen(false)} destroyOnHidden forceRender>
+        <Form form={keyForm} layout="vertical" initialValues={{ protocol: 'OPENAI_CHAT', maxConcurrency: 1, status: 'ACTIVE' }}>
+          <Form.Item name="protocol" label="接口协议" rules={[{ required: true, message: '请选择接口协议' }]}>
+            <Select options={(editorKind === 'IMAGE' ? imageProtocolOptions : textProtocolOptions) as Array<{ value: AiKeyValues['protocol']; label: string }>} />
           </Form.Item>
-          <Form.Item name="textApiKey" label="文本 API Key" extra={editingKey ? `当前：${editingKey.textKeyHint}；留空表示不更换` : undefined} rules={editingKey ? [] : [{ required: true, message: '请输入文本 API Key' }]}>
-            <Input.Password autoComplete="new-password" placeholder={editingKey ? '留空保持现有文本密钥' : '请输入文本 API Key'} />
+          <Form.Item name="model" label="模型" rules={[{ required: true, message: '请输入模型' }]}>
+            <Input placeholder={editorKind === 'IMAGE'
+              ? (protocol === 'ALIYUN_DASHSCOPE' ? 'qwen-image-3.0-pro' : protocol === 'GOOGLE_GEMINI' ? 'gemini-2.5-flash-image' : 'gpt-image-1')
+              : (protocol === 'ANTHROPIC_MESSAGES' ? 'claude-sonnet-4-5' : protocol === 'GOOGLE_GEMINI' ? 'gemini-2.5-flash' : 'gpt-4.1-mini')} />
           </Form.Item>
-          <Title level={5}>图片接口</Title>
-          <Row gutter={16}>
-            <Col xs={24} md={12}>
-              <Form.Item name="imageProtocol" label="接口协议" rules={[{ required: true, message: '请选择图片接口协议' }]}>
-                <Select options={imageProtocolOptions} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={12}>
-              <Form.Item name="imageModel" label="图片模型" rules={[{ required: true, message: '请输入图片模型' }]}>
-                <Input placeholder={imageProtocol === 'ALIYUN_DASHSCOPE' ? 'qwen-image-3.0-pro' : imageProtocol === 'GOOGLE_GEMINI' ? 'gemini-2.5-flash-image' : 'gpt-image-1'} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Form.Item name="imageApiUrl" label="图片完整接口地址" extra={imageEndpointHint(imageProtocol)} rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }, { pattern: /^https:\/\//, message: '接口地址必须使用 HTTPS' }]}>
-            <Input placeholder={imageProtocol === 'ALIYUN_DASHSCOPE' ? 'https://dashscope.aliyuncs.com/api/v1/services/aigc/image-generation/generation' : imageProtocol === 'GOOGLE_GEMINI' ? 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent' : 'https://api.openai.com/v1/images/generations'} />
+          <Form.Item name="apiUrl" label="完整接口地址" extra={editorKind === 'IMAGE' ? imageEndpointHint(protocol as AiImageProtocol) : textEndpointHint(protocol as AiTextProtocol)} rules={[{ required: true, type: 'url', message: '请输入有效的 HTTPS 地址' }, { pattern: /^https:\/\//, message: '接口地址必须使用 HTTPS' }]}>
+            <Input placeholder={editorKind === 'IMAGE'
+              ? (protocol === 'ALIYUN_DASHSCOPE' ? 'https://dashscope.aliyuncs.com/api/v1/services/aigc/image-generation/generation' : protocol === 'GOOGLE_GEMINI' ? 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent' : 'https://api.openai.com/v1/images/generations')
+              : (protocol === 'ANTHROPIC_MESSAGES' ? 'https://api.anthropic.com/v1/messages' : protocol === 'GOOGLE_GEMINI' ? 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent' : 'https://api.openai.com/v1/chat/completions')} />
           </Form.Item>
-          <Form.Item name="imageApiKey" label="图片 API Key" extra={editingKey ? `当前：${editingKey.imageKeyHint}；留空表示不更换` : undefined} rules={editingKey ? [] : [{ required: true, message: '请输入图片 API Key' }]}>
-            <Input.Password autoComplete="new-password" placeholder={editingKey ? '留空保持现有图片密钥' : '请输入图片 API Key'} />
+          <Form.Item name="apiKey" label="API Key" extra={editingKey ? `当前：${editingKey.keyHint}；留空表示不更换` : undefined} rules={editingKey ? [] : [{ required: true, message: '请输入 API Key' }]}>
+            <Input.Password autoComplete="new-password" placeholder={editingKey ? '留空保持现有密钥' : '请输入 API Key'} />
           </Form.Item>
           <Form.Item name="maxConcurrency" label="最大并发数" rules={[{ required: true, message: '请输入并发数' }]}>
             <InputNumber min={1} max={100} precision={0} style={{ width: '100%' }} />

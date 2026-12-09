@@ -1,3 +1,4 @@
+import './network.js';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { executeProductionJob, failProductionJob, type ProductionJob } from '../../core/src/index.ts';

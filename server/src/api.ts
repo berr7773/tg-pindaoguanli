@@ -1,3 +1,4 @@
+import './network.js';
 import { serve } from '@hono/node-server';
 import { app } from '../../core/src/index.ts';
 import { config } from './config.js';
