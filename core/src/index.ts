@@ -2909,7 +2909,7 @@ function registerApi(prefix: string) {
     const intervalRow = await c.env.DB.prepare('SELECT publish_interval_hours, post_last_cycle_at, post_rotation_created_at, post_rotation_id FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ publish_interval_hours: number; post_last_cycle_at: string | null; post_rotation_created_at: string | null; post_rotation_id: string | null }>();
     const statusFilter = sendStatus === 'sent' ? 'AND article.published_at IS NOT NULL' : '';
     const orderBy = sendStatus === 'pending'
-      ? 'CASE WHEN ? IS NULL OR ? IS NULL THEN 0 WHEN article.created_at > ? OR (article.created_at = ? AND article.id > ?) THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC'
+      ? 'CASE WHEN CAST(? AS TEXT) IS NULL OR CAST(? AS TEXT) IS NULL THEN 0 WHEN article.created_at > CAST(? AS TEXT) OR (article.created_at = CAST(? AS TEXT) AND article.id > CAST(? AS TEXT)) THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC'
       : sendStatus === 'sent' ? 'article.published_at DESC' : 'article.created_at DESC';
     const cursorCreated = intervalRow?.post_rotation_created_at ?? null;
     const cursorId = intervalRow?.post_rotation_id ?? null;
