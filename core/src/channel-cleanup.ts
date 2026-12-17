@@ -492,7 +492,7 @@ async function handleChannelPost(env: CleanupEnv, token: string, tenantId: strin
   const channel = await env.DB.prepare(`SELECT channels.id, channels.name, channels.category_id, channels.chat_id, categories.ad_cleanup_mode, categories.parent_id
     FROM channels
     INNER JOIN categories ON categories.id = channels.category_id AND categories.tenant_id = channels.tenant_id
-    WHERE channels.tenant_id = ? AND channels.chat_id = ? AND channels.is_collected = 1 AND channels.status = 'ACTIVE' AND channels.ad_cleanup_enabled = 1
+    WHERE channels.tenant_id = ? AND channels.chat_id = ? AND channels.status = 'ACTIVE'
     LIMIT 1`)
     .bind(tenantId, chatId).first<ArmedChannel>();
   if (!channel || channel.ad_cleanup_mode === 'OFF') return;

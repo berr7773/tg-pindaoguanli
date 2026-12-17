@@ -160,8 +160,8 @@ export function ChannelCleanupPanel({ categoryId, library = false, parentName, o
       </div>
       <Text type="secondary">
         {library
-          ? '规则放在这一级分类下，所有二级分类共用，不用每个分类再设一遍。每个二级分类自己选择关闭、只记录或自动删除；频道还要单独打开广告清理。本系统发出的帖子会跳过。'
-          : `规则库在一级「${parentName ?? '上级分类'}」，下面的二级分类共用。这里只决定这个分类是关闭、只记录，还是自动删除。`}
+          ? '规则放在这一级分类下，所有二级分类共用。每个二级分类自己选择关闭、只记录或自动删除。打开后，该分类下所有启用的频道都会清理，已收录和未收录都生效。本系统发出的帖子会跳过。'
+          : `规则库在一级「${parentName ?? '上级分类'}」，下面的二级分类共用。打开后，这个分类下所有启用的频道都会按规则清理，已收录和未收录都生效。`}
       </Text>
       {settings && !settings.webhookReady && <Alert type="warning" showIcon className="workspace-alert" message={settings.webhookMessage || '机器人还收不到频道新帖'} />}
       {library && (

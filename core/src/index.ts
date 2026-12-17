@@ -3,7 +3,7 @@ import { cors } from 'hono/cors';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { z } from 'zod';
 import type { Database, JobQueue, ObjectStorage, PreparedStatement } from './platform.ts';
-import { assertBotCanDeleteChannelMessages, CleanupError, clearBotWebhook, clearChannelCleanupLogs, createAdBlockRule, deleteAdBlockRule, drainPendingChannelCleanups, getChannelCleanup, handleTelegramWebhook, ownedPostMarker, reconnectChannelCleanup, recordOutboundMessage, setChannelCleanupMode, setCleanupLogRetention, syncBotWebhook, syncParentWebhooks, textWithOwnedMarker, updateAdBlockRule } from './channel-cleanup';
+import { assertBotCanDeleteChannelMessages, CleanupError, clearBotWebhook, clearChannelCleanupLogs, createAdBlockRule, deleteAdBlockRule, drainPendingChannelCleanups, getChannelCleanup, handleTelegramWebhook, ownedPostMarker, reconnectChannelCleanup, recordOutboundMessage, setChannelCleanupMode, setCleanupLogRetention, syncBotWebhook, textWithOwnedMarker, updateAdBlockRule } from './channel-cleanup';
 import { assertPublicUrl, clientSource, fetchCredentialed, fetchPublic, loginLockActive, nextLoginFailures, RestrictedUrlError, topicLooksLikeUrl } from './public-url';
 import { compileTelegramCustomEmoji, prepareTelegramCaption, type TelegramCustomEmoji } from './telegram-emoji';
 
@@ -738,6 +738,8 @@ async function generateSynchronousImage(runtime: AiRuntime, prompt: string, widt
 async function saveGeneratedImage(env: Env, tenantId: string, thumbnailId: string, image: GeneratedImage) {
   if (env.ASSETS) {
     await env.ASSETS.put(`thumbnails/${tenantId}/${thumbnailId}.png`, image.buffer, { httpMetadata: { contentType: image.contentType, cacheControl: 'private, max-age=3600' } });
+    const publicBase = await mediaLibraryPublicBase(env.DB);
+    if (publicBase) return `${publicBase}/thumbnails/${tenantId}/${thumbnailId}.png`;
     return `/api/assets/${encodeURIComponent(tenantId)}/${encodeURIComponent(thumbnailId)}.png`;
   }
   return `data:${image.contentType};base64,${base64FromBuffer(image.buffer)}`;
@@ -1472,10 +1474,18 @@ function decodeDataImage(url: string) {
 }
 
 function thumbnailObjectKey(assetUrl: string, tenantId: string) {
-  const match = assetUrl.match(/\/assets\/([^/]+)\/([^/.]+)\.png(?:\?.*)?$/);
+  const match = assetUrl.match(/\/(?:assets|thumbnails)\/([^/]+)\/([^/.]+)\.png(?:[?#].*)?$/);
   if (!match) return null;
-  if (decodeURIComponent(match[1]) !== tenantId) return null;
-  return `thumbnails/${tenantId}/${match[2]}.png`;
+  let owner = match[1];
+  let id = match[2];
+  try {
+    owner = decodeURIComponent(owner);
+    id = decodeURIComponent(id);
+  } catch {
+    return null;
+  }
+  if (owner !== tenantId || !id) return null;
+  return `thumbnails/${tenantId}/${id}.png`;
 }
 
 async function loadThumbnailBytes(env: Env, tenantId: string, assetUrl: string | null) {
@@ -1893,12 +1903,7 @@ async function reservePostChannelSlot(env: Env, tenantId: string, categoryId: st
   throw new Error('频道轮转分配正忙，请稍后重试');
 }
 
-async function assignPostChannel(env: Env, tenantId: string, categoryId: string, article: { id: string; assigned_channel_id: string | null }): Promise<PostChannel | null> {
-  if (article.assigned_channel_id) {
-    const assigned = await env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE id = ? AND category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' LIMIT 1")
-      .bind(article.assigned_channel_id, categoryId, tenantId).first<{ id: string; name: string; chat_id: string }>();
-    if (assigned) return { id: assigned.id, name: assigned.name, chatId: assigned.chat_id };
-  }
+async function assignPostChannel(env: Env, tenantId: string, categoryId: string, article: { id: string }): Promise<PostChannel | null> {
   const channels = await env.DB.prepare("SELECT id, name, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC")
     .bind(categoryId, tenantId).all<{ id: string; name: string; chat_id: string }>();
   const targets = channels.results ?? [];
@@ -1906,19 +1911,18 @@ async function assignPostChannel(env: Env, tenantId: string, categoryId: string,
   const slot = await reservePostChannelSlot(env, tenantId, categoryId);
   if (slot === null) return null;
   const selected = targets[((slot % targets.length) + targets.length) % targets.length]!;
-  await env.DB.prepare("UPDATE ai_articles SET assigned_channel_id = ?, assigned_channel_name = ?, assigned_channel_chat_id = ? WHERE id = ? AND tenant_id = ? AND published_at IS NULL AND publish_status = 'SENDING'")
+  await env.DB.prepare("UPDATE ai_articles SET assigned_channel_id = ?, assigned_channel_name = ?, assigned_channel_chat_id = ? WHERE id = ? AND tenant_id = ? AND publish_status = 'SENDING'")
     .bind(selected.id, selected.name, selected.chat_id, article.id, tenantId).run();
   return { id: selected.id, name: selected.name, chatId: selected.chat_id };
 }
 
-async function publishCompletedArticle(env: Env, tenantId: string, categoryId: string, postId: string): Promise<PublishAttempt> {
+async function publishCompletedArticle(env: Env, tenantId: string, categoryId: string, postId: string, preset?: PostChannel): Promise<PublishAttempt> {
   const empty: PublishAttempt = { ok: false, sent: [], failed: [], truncated: false, publishedAt: null };
   const boundary = await getCategoryBoundary(env.DB, categoryId, tenantId);
   if (!boundary?.parent_id) return { ...empty, error: '帖子发布只属于二级分类' };
   const article = await env.DB.prepare("SELECT id, title, content, published_at, publish_status, assigned_channel_id FROM ai_articles WHERE id = ? AND category_id = ? AND tenant_id = ? AND status = 'COMPLETED' LIMIT 1")
     .bind(postId, categoryId, tenantId).first<{ id: string; title: string; content: string; published_at: string | null; publish_status: string; assigned_channel_id: string | null }>();
   if (!article) return { ...empty, error: '帖子不存在或无权访问' };
-  if (article.published_at || article.publish_status === 'SENT') return { ...empty, error: '该帖已经发送过，不能重复发送' };
   if (article.publish_status === 'SENDING') return { ...empty, error: '该帖正在发送，请勿重复操作' };
   const thumb = await env.DB.prepare("SELECT asset_url FROM ai_thumbnails WHERE article_id = ? AND tenant_id = ? AND status = 'COMPLETED' ORDER BY created_at DESC LIMIT 1").bind(article.id, tenantId).first<{ asset_url: string }>();
   if (!thumb) return { ...empty, error: '完整帖子需要已完成的配图' };
@@ -1927,15 +1931,21 @@ async function publishCompletedArticle(env: Env, tenantId: string, categoryId: s
   const templates = await env.DB.prepare("SELECT details.label, details.url, templates.silent FROM template_buttons details INNER JOIN button_templates templates ON templates.id = details.template_id WHERE templates.category_id = ? AND templates.tenant_id = ? AND templates.status = 'ACTIVE' ORDER BY templates.updated_at DESC, details.sort_order ASC")
     .bind(boundary.parent_id, tenantId).all<Record<string, unknown>>();
   const attemptedAt = now();
-  const claimed = await env.DB.prepare("UPDATE ai_articles SET publish_status = 'SENDING', publish_error = NULL, publish_attempt_count = publish_attempt_count + 1, publish_attempted_at = ? WHERE id = ? AND tenant_id = ? AND published_at IS NULL AND publish_status IN ('UNSENT', 'FAILED')")
+  const claimed = await env.DB.prepare("UPDATE ai_articles SET publish_status = 'SENDING', publish_error = NULL, publish_attempt_count = publish_attempt_count + 1, publish_attempted_at = ? WHERE id = ? AND tenant_id = ? AND publish_status <> 'SENDING'")
     .bind(attemptedAt, article.id, tenantId).run();
-  if (!Number(claimed.meta.changes ?? 0)) return { ...empty, error: '该帖正在发送或已经发送，请刷新后重试' };
+  if (!Number(claimed.meta.changes ?? 0)) return { ...empty, error: '该帖正在发送，请刷新后重试' };
   const markup = telegramReplyMarkup((templates.results ?? []).map((item) => ({ label: String(item.label), url: String(item.url) })));
   const silent = (templates.results ?? []).some((item) => Number(item.silent) === 1);
   let target: PostChannel | null = null;
   let clipped = { text: '', truncated: false };
   try {
-    target = await assignPostChannel(env, tenantId, categoryId, article);
+    if (preset) {
+      target = preset;
+      await env.DB.prepare("UPDATE ai_articles SET assigned_channel_id = ?, assigned_channel_name = ?, assigned_channel_chat_id = ? WHERE id = ? AND tenant_id = ? AND publish_status = 'SENDING'")
+        .bind(preset.id, preset.name, preset.chatId, article.id, tenantId).run();
+    } else {
+      target = await assignPostChannel(env, tenantId, categoryId, article);
+    }
     if (!target) throw new Error('还没有未收录且启用的频道，无法发布普通帖子');
     const photo = await loadThumbnailBytes(env, tenantId, thumb.asset_url);
     clipped = clipTelegramText(telegramPostText(article.title, article.content), photo ? 1024 : 4096);
@@ -1966,8 +1976,36 @@ async function publishCompletedArticle(env: Env, tenantId: string, categoryId: s
   }
 }
 
+async function nextRotationPosts(env: Env, tenantId: string, categoryId: string, cursorCreatedAt: string | null, cursorId: string | null, count: number) {
+  const where = `article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists}`;
+  const select = `SELECT article.id, article.title, article.created_at FROM ai_articles article WHERE ${where}`;
+  let ordered: Array<{ id: string; title: string; created_at: string }> = [];
+  if (cursorCreatedAt && cursorId) {
+    const after = await env.DB.prepare(`${select} AND (article.created_at > ? OR (article.created_at = ? AND article.id > ?)) ORDER BY article.created_at ASC, article.id ASC LIMIT ?`)
+      .bind(categoryId, tenantId, cursorCreatedAt, cursorCreatedAt, cursorId, count)
+      .all<{ id: string; title: string; created_at: string }>();
+    ordered = after.results ?? [];
+  }
+  if (ordered.length < count) {
+    const head = await env.DB.prepare(`${select} ORDER BY article.created_at ASC, article.id ASC LIMIT ?`)
+      .bind(categoryId, tenantId, count)
+      .all<{ id: string; title: string; created_at: string }>();
+    const seen = new Set(ordered.map((post) => post.id));
+    for (const row of head.results ?? []) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      ordered.push(row);
+      if (ordered.length >= count) break;
+    }
+  }
+  if (!ordered.length) return [];
+  const posts = ordered.slice(0, count);
+  while (posts.length < count) posts.push(ordered[posts.length % ordered.length]!);
+  return posts;
+}
+
 async function drainDuePublishes(env: Env) {
-  const categories = await env.DB.prepare("SELECT id, tenant_id, parent_id, publish_interval_hours, post_last_cycle_at FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND publish_interval_hours > 0").all<{ id: string; tenant_id: string; parent_id: string; publish_interval_hours: number; post_last_cycle_at: string | null }>();
+  const categories = await env.DB.prepare("SELECT id, tenant_id, parent_id, publish_interval_hours, post_last_cycle_at, post_rotation_created_at, post_rotation_id FROM categories WHERE parent_id IS NOT NULL AND status = 'RUNNING' AND publish_interval_hours > 0").all<{ id: string; tenant_id: string; parent_id: string; publish_interval_hours: number; post_last_cycle_at: string | null; post_rotation_created_at: string | null; post_rotation_id: string | null }>();
   for (const category of categories.results ?? []) {
     const intervalHours = Number(category.publish_interval_hours ?? 0);
     if (intervalHours <= 0) continue;
@@ -1982,48 +2020,8 @@ async function drainDuePublishes(env: Env) {
     ]);
     const targets = channels.results ?? [];
     if (!targets.length || !bot) continue;
-
-    const [assignedPosts, unassignedPosts] = await Promise.all([
-      env.DB.prepare(`WITH ranked AS (
-        SELECT article.id, article.title, article.assigned_channel_id,
-          ROW_NUMBER() OVER (
-            PARTITION BY article.assigned_channel_id
-            ORDER BY CASE article.publish_status WHEN 'FAILED' THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC
-          ) AS channel_rank
-        FROM ai_articles article
-        INNER JOIN channels channel ON channel.id = article.assigned_channel_id
-          AND channel.category_id = article.category_id
-          AND channel.tenant_id = article.tenant_id
-          AND channel.status = 'ACTIVE'
-          AND channel.is_collected = 0
-        WHERE article.category_id = ? AND article.tenant_id = ?
-          AND article.status = 'COMPLETED' AND article.published_at IS NULL
-          AND article.publish_status IN ('UNSENT', 'FAILED') AND ${completePostExists}
-      ) SELECT id, title, assigned_channel_id FROM ranked WHERE channel_rank = 1`)
-        .bind(category.id, category.tenant_id).all<{ id: string; title: string; assigned_channel_id: string }>(),
-      env.DB.prepare(`SELECT article.id, article.title FROM ai_articles article
-        WHERE article.category_id = ? AND article.tenant_id = ?
-          AND article.status = 'COMPLETED' AND article.published_at IS NULL
-          AND article.publish_status IN ('UNSENT', 'FAILED') AND ${completePostExists}
-          AND NOT EXISTS (
-            SELECT 1 FROM channels channel
-            WHERE channel.id = article.assigned_channel_id
-              AND channel.category_id = article.category_id
-              AND channel.tenant_id = article.tenant_id
-              AND channel.status = 'ACTIVE'
-              AND channel.is_collected = 0
-          )
-        ORDER BY CASE article.publish_status WHEN 'FAILED' THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC
-        LIMIT ?`)
-        .bind(category.id, category.tenant_id, targets.length).all<{ id: string; title: string }>(),
-    ]);
-    const assignedByChannel = new Map((assignedPosts.results ?? []).map((post) => [post.assigned_channel_id, post]));
-    const available = [...(unassignedPosts.results ?? [])];
-    const batch = targets.flatMap((channel) => {
-      const post = assignedByChannel.get(channel.id) ?? available.shift();
-      return post ? [{ post, channel }] : [];
-    });
-    if (!batch.length) continue;
+    const posts = await nextRotationPosts(env, category.tenant_id, category.id, category.post_rotation_created_at, category.post_rotation_id, targets.length);
+    if (!posts.length) continue;
 
     const cycleStartedAt = now();
     const dueBefore = new Date(Date.now() - intervalMs).toISOString();
@@ -2031,15 +2029,20 @@ async function drainDuePublishes(env: Env) {
       .bind(cycleStartedAt, cycleStartedAt, category.id, category.tenant_id, dueBefore).run();
     if (!Number(claimed.meta.changes ?? 0)) continue;
 
-    const assignments = await env.DB.batch(batch.map(({ post, channel }) => env.DB.prepare("UPDATE ai_articles SET assigned_channel_id = ?, assigned_channel_name = ?, assigned_channel_chat_id = ? WHERE id = ? AND category_id = ? AND tenant_id = ? AND published_at IS NULL AND publish_status IN ('UNSENT', 'FAILED')")
-      .bind(channel.id, channel.name, channel.chat_id, post.id, category.id, category.tenant_id)));
-    for (let index = 0; index < batch.length; index += 1) {
-      if (!Number(assignments[index]?.meta.changes ?? 0)) continue;
-      const { post, channel } = batch[index]!;
-      const result = await publishCompletedArticle(env, category.tenant_id, category.id, post.id);
+    let lastSent: { id: string; created_at: string } | null = null;
+    for (let index = 0; index < targets.length; index += 1) {
+      const post = posts[index]!;
+      const channel = targets[index]!;
+      const result = await publishCompletedArticle(env, category.tenant_id, category.id, post.id, { id: channel.id, name: channel.name, chatId: channel.chat_id });
       await writeGenerationLog(env.DB, category.tenant_id, category.id, 'ARTICLE', result.ok ? 'SUCCESS' : 'FAILED', post.title, result.ok ? `自动发布成功：${channel.name}` : `自动发布失败：${result.error ?? '未知错误'}`).catch(() => undefined);
+      if (!result.ok) break;
+      lastSent = post;
     }
-    console.log(JSON.stringify({ event: 'category_publish_cycle', tenantId: category.tenant_id, categoryId: category.id, channelCount: targets.length, scheduledCount: batch.length, cycleStartedAt }));
+    if (lastSent) {
+      await env.DB.prepare('UPDATE categories SET post_rotation_created_at = ?, post_rotation_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(lastSent.created_at, lastSent.id, now(), category.id, category.tenant_id).run();
+    }
+    console.log(JSON.stringify({ event: 'category_publish_cycle', tenantId: category.tenant_id, categoryId: category.id, channelCount: targets.length, scheduledCount: posts.length, sentThrough: lastSent?.id ?? null, cycleStartedAt }));
   }
 }
 
@@ -2903,20 +2906,27 @@ function registerApi(prefix: string) {
     }).safeParse(c.req.query());
     if (!query.success) return c.json({ error: 'invalid_request', message: '分页参数不正确' }, 400);
     const { page, pageSize, sendStatus } = query.data; const offset = (page - 1) * pageSize;
-    const statusFilter = sendStatus === 'sent' ? 'AND article.published_at IS NOT NULL' : sendStatus === 'pending' ? 'AND article.published_at IS NULL' : '';
-    const orderBy = sendStatus === 'sent' ? 'article.published_at DESC' : 'article.created_at DESC';
-    const [articles, pendingRow, sentRow, templates, channels, intervalRow] = await Promise.all([
+    const intervalRow = await c.env.DB.prepare('SELECT publish_interval_hours, post_last_cycle_at, post_rotation_created_at, post_rotation_id FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ publish_interval_hours: number; post_last_cycle_at: string | null; post_rotation_created_at: string | null; post_rotation_id: string | null }>();
+    const statusFilter = sendStatus === 'sent' ? 'AND article.published_at IS NOT NULL' : '';
+    const orderBy = sendStatus === 'pending'
+      ? 'CASE WHEN ? IS NULL OR ? IS NULL THEN 0 WHEN article.created_at > ? OR (article.created_at = ? AND article.id > ?) THEN 0 ELSE 1 END, article.created_at ASC, article.id ASC'
+      : sendStatus === 'sent' ? 'article.published_at DESC' : 'article.created_at DESC';
+    const cursorCreated = intervalRow?.post_rotation_created_at ?? null;
+    const cursorId = intervalRow?.post_rotation_id ?? null;
+    const listBinds = sendStatus === 'pending'
+      ? [categoryId, tenantId, cursorCreated, cursorId, cursorCreated, cursorCreated, cursorId, pageSize, offset]
+      : [categoryId, tenantId, pageSize, offset];
+    const [articles, pendingRow, sentRow, templates, channels] = await Promise.all([
       c.env.DB.prepare(`SELECT article.id, article.category_id, article.title, article.content, article.created_at, article.published_at,
         article.publish_status, article.assigned_channel_id, article.assigned_channel_name, article.assigned_channel_chat_id,
         article.publish_error, article.publish_attempt_count,
         (SELECT channel.username FROM channels channel WHERE channel.id = article.assigned_channel_id AND channel.tenant_id = article.tenant_id LIMIT 1) AS assigned_channel_username,
         (SELECT thumbnail.asset_url FROM ai_thumbnails thumbnail WHERE thumbnail.article_id = article.id AND thumbnail.tenant_id = article.tenant_id AND thumbnail.status = 'COMPLETED' ORDER BY thumbnail.created_at DESC LIMIT 1) AS thumbnail_url
-        FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists} ${statusFilter} ORDER BY ${orderBy} LIMIT ? OFFSET ?`).bind(categoryId, tenantId, pageSize, offset).all<Record<string, unknown>>(),
-      c.env.DB.prepare(`SELECT COUNT(*) AS total FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists} AND article.published_at IS NULL`).bind(categoryId, tenantId).first<{ total: number }>(),
+        FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists} ${statusFilter} ORDER BY ${orderBy} LIMIT ? OFFSET ?`).bind(...listBinds).all<Record<string, unknown>>(),
+      c.env.DB.prepare(`SELECT COUNT(*) AS total FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists}`).bind(categoryId, tenantId).first<{ total: number }>(),
       c.env.DB.prepare(`SELECT COUNT(*) AS total FROM ai_articles article WHERE article.category_id = ? AND article.tenant_id = ? AND article.status = 'COMPLETED' AND ${completePostExists} AND article.published_at IS NOT NULL`).bind(categoryId, tenantId).first<{ total: number }>(),
       c.env.DB.prepare("SELECT details.label, details.url, templates.silent FROM template_buttons details INNER JOIN button_templates templates ON templates.id = details.template_id WHERE templates.category_id = ? AND templates.tenant_id = ? AND templates.status = 'ACTIVE' ORDER BY templates.updated_at DESC, details.sort_order ASC").bind(categoryBoundary.parent_id, tenantId).all<Record<string, unknown>>(),
       c.env.DB.prepare("SELECT id, name, username, chat_id FROM channels WHERE category_id = ? AND tenant_id = ? AND is_collected = 0 AND status = 'ACTIVE' ORDER BY created_at ASC, id ASC").bind(categoryId, tenantId).all<Record<string, unknown>>(),
-      c.env.DB.prepare('SELECT publish_interval_hours, post_last_cycle_at FROM categories WHERE id = ? AND tenant_id = ? LIMIT 1').bind(categoryId, tenantId).first<{ publish_interval_hours: number; post_last_cycle_at: string | null }>(),
     ]);
     const buttons: Array<{ label: string; url: string }> = [];
     for (const item of templates.results ?? []) buttons.push({ label: String(item.label), url: String(item.url) });
@@ -2948,7 +2958,7 @@ function registerApi(prefix: string) {
         createdAt: String(row.created_at),
         publishedAt: row.published_at ? String(row.published_at) : null,
       })),
-      pagination: { page, pageSize, total: sendStatus === 'sent' ? sent : sendStatus === 'pending' ? pending : pending + sent },
+      pagination: { page, pageSize, total: sendStatus === 'sent' ? sent : pending },
       counts: { pending, sent },
       schedule: { intervalHours, lastPublishedAt, nextEligibleAt: nextPublishAt(lastPublishedAt, intervalHours) },
     });
@@ -3518,7 +3528,6 @@ function registerApi(prefix: string) {
         if (bound) return c.json({ error: 'channel_already_bound', message: channelBoundMessage(bound.category_name) }, 409);
       }
       if (type === 'channels' && input.isCollected === false) {
-        input.adCleanupEnabled = false;
         input.replacePreviousPush = false;
         input.pushTtlMinutes = null;
       } else if (type === 'channels' && (input.replacePreviousPush === true || typeof input.pushTtlMinutes === 'number')) {
@@ -3532,19 +3541,6 @@ function registerApi(prefix: string) {
         } catch (error) {
           return c.json({ error: 'channel_cleanup_permission', message: error instanceof Error ? error.message : '机器人没有删除消息权限' }, error instanceof CleanupError ? error.status : 409);
         }
-      }
-      if (type === 'channels' && input.adCleanupEnabled === true) {
-        const collected = input.isCollected !== undefined ? Boolean(input.isCollected) : Number(current.is_collected) === 1;
-        if (!collected) return c.json({ error: 'channel_not_collected', message: '请先收录该频道，再开启广告清理' }, 409);
-        if (String(input.status ?? current.status) !== 'ACTIVE') return c.json({ error: 'channel_inactive', message: '请先启用该频道，再开启广告清理' }, 409);
-        const cleanupBot = await c.env.DB.prepare("SELECT token_ciphertext FROM bots WHERE category_id = ? AND tenant_id = ? AND status = 'ACTIVE' AND token_ciphertext IS NOT NULL AND token_ciphertext <> '' ORDER BY updated_at DESC LIMIT 1").bind(boundary.parent_id, tenantId).first<{ token_ciphertext: string }>();
-        if (!cleanupBot) return c.json({ error: 'bot_required', message: '请先在一级分类启用带有效 Token 的机器人' }, 409);
-        try {
-          await assertBotCanDeleteChannelMessages(cleanupBot.token_ciphertext, String(input.chatId ?? current.chat_id));
-        } catch (error) {
-          return c.json({ error: 'channel_cleanup_permission', message: error instanceof Error ? error.message : '机器人没有删除消息权限' }, error instanceof CleanupError ? error.status : 409);
-        }
-        if (boundary.parent_id) await syncParentWebhooks(c.env, tenantId, boundary.parent_id).catch(() => undefined);
       }
       add('name', 'name', input.name); add('status', 'status', input.status); if (type === 'bots') { add('username', 'username', input.username); } else if (type === 'buttons') { add('label', 'label', input.label); add('url', 'url', input.url); add('sortOrder', 'sort_order', input.sortOrder); } else if (type === 'channels') { add('username', 'username', input.username); add('chatId', 'chat_id', input.chatId); if (input.accountKey !== undefined) add('accountKey', 'account_key', input.accountKey || null); if (input.isCollected !== undefined) add('isCollected', 'is_collected', sqliteFlag(input.isCollected)); if (input.adCleanupEnabled !== undefined) add('adCleanupEnabled', 'ad_cleanup_enabled', sqliteFlag(input.adCleanupEnabled)); if (input.replacePreviousPush !== undefined) add('replacePreviousPush', 'replace_previous_push', sqliteFlag(input.replacePreviousPush)); if (input.pushTtlMinutes !== undefined) add('pushTtlMinutes', 'push_ttl_minutes', input.pushTtlMinutes); } else { add('description', 'description', input.description ?? null); if (input.silent !== undefined) add('silent', 'silent', sqliteFlag(input.silent)); if (input.buttons !== undefined) add('buttons', 'buttons_json', JSON.stringify(input.buttons)); }
       if (updates.length) {

@@ -58,6 +58,8 @@ function fixture(t) {
     ALTER TABLE channels ADD COLUMN ad_cleanup_enabled INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE channels ADD COLUMN replace_previous_push INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE channels ADD COLUMN push_ttl_minutes INTEGER;
+    ALTER TABLE categories ADD COLUMN post_rotation_created_at TEXT;
+    ALTER TABLE categories ADD COLUMN post_rotation_id TEXT;
     ALTER TABLE ai_api_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'TEXT';
     ALTER TABLE bots ADD COLUMN webhook_secret TEXT;
     CREATE TABLE outbound_channel_messages (
@@ -173,8 +175,8 @@ test('ordinary post targets and manual publishing exclude collected, inactive an
   assert.deepEqual(library.body.data[0].channels.map((c) => c.id), ['ordinary']);
   assert.equal((await f.request('posts/post/publish', 'POST')).status, 200);
   assert.deepEqual(f.deliveries.map((d) => d.chat_id), ['ordinary']);
-  assert.equal((await f.request('posts/post/publish', 'POST')).status, 409);
-  assert.equal(f.deliveries.length, 1);
+  assert.equal((await f.request('posts/post/publish', 'POST')).status, 200);
+  assert.deepEqual(f.deliveries.map((d) => d.chat_id), ['ordinary', 'ordinary']);
 });
 
 test('retry reassigns a previously failed ordinary post from a collected channel', async (t) => {
@@ -213,6 +215,48 @@ test('scheduled cycle assigns ten distinct posts to ten uncollected channels', a
   assert.ok(f.deliveries.every((d) => d.chat_id.startsWith('ordinary-')));
   await runServerScheduledTasks(f.env);
   assert.equal(f.deliveries.length, 10);
+});
+
+test('ordinary posts rotate through generation history and wrap', async (t) => {
+  const f = fixture(t);
+  f.channel('ordinary');
+  f.article('A');
+  f.article('B');
+  f.sqlite.exec("UPDATE ai_articles SET created_at = '2026-01-02T00:00:00.000Z' WHERE id = 'B'");
+  f.sqlite.exec("UPDATE categories SET publish_interval_hours = 8 WHERE id = 'category'");
+  await runServerScheduledTasks(f.env);
+  f.sqlite.exec("UPDATE categories SET post_last_cycle_at = NULL WHERE id = 'category'");
+  await runServerScheduledTasks(f.env);
+  f.sqlite.exec("UPDATE categories SET post_last_cycle_at = NULL WHERE id = 'category'");
+  await runServerScheduledTasks(f.env);
+  assert.deepEqual(f.deliveries.map((item) => item.text.split('\n')[0]), ['A', 'B', 'A']);
+  const pending = await f.request('posts');
+  assert.equal(pending.body.counts.pending, 2);
+  assert.deepEqual(pending.body.data.map((post) => post.id), ['B', 'A']);
+});
+
+test('cleanup applies to uncollected channels when the category mode is on', async (t) => {
+  const f = fixture(t);
+  f.channel('ordinary');
+  const timestamp = '2026-01-01T00:00:00.000Z';
+  f.sqlite.exec("UPDATE channels SET chat_id = '-100789', ad_cleanup_enabled = 0 WHERE id = 'ordinary'");
+  f.sqlite.exec("UPDATE categories SET ad_cleanup_mode = 'DELETE' WHERE id = 'category'");
+  f.sqlite.exec("UPDATE bots SET webhook_secret = 'secret' WHERE id = 'bot'");
+  f.sqlite.prepare('INSERT INTO ad_block_rules (id, tenant_id, category_id, match_type, pattern, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)')
+    .run('rule', 'default', 'parent', 'KEYWORD', '赞助', timestamp, timestamp);
+  const deleted = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.match(String(url), /\/botfake-token\/deleteMessage$/);
+    deleted.push(JSON.parse(options.body));
+    return Response.json({ ok: true, result: true });
+  });
+  const response = await app.request('/api/telegram/webhook/bot', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'secret' },
+    body: JSON.stringify({ update_id: 1, channel_post: { message_id: 8, chat: { id: -100789 }, text: '欢迎赞助' } }),
+  }, f.env);
+  assert.equal(response.status, 200);
+  assert.deepEqual(deleted, [{ chat_id: '-100789', message_id: 8 }]);
 });
 
 test('advertisements rotate A B C A for all collected channels and respect the interval', async (t) => {

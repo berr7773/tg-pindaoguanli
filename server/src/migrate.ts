@@ -17,6 +17,7 @@ const migrations = [
   { id: '0013_cleanup_log_retention', file: '0013_cleanup_log_retention.sql' },
   { id: '0014_cleanup_log_retry', file: '0014_cleanup_log_retry.sql' },
   { id: '0015_channel_push_lifetime', file: '0015_channel_push_lifetime.sql' },
+  { id: '0016_post_rotation', file: '0016_post_rotation.sql' },
 ];
 const client = await pool.connect();
 

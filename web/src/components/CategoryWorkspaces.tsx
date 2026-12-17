@@ -330,7 +330,7 @@ function scheduleSummary(schedule?: PublishSchedule | null) {
   if (!schedule || schedule.intervalHours <= 0) return '自动发送已关闭，只手动发布。';
   const last = schedule.lastPublishedAt ? new Date(schedule.lastPublishedAt).toLocaleString() : '尚未发送';
   const next = schedule.nextEligibleAt ? new Date(schedule.nextEligibleAt).toLocaleString() : '现在';
-  return `每 ${schedule.intervalHours} 小时为全部未收录且启用的频道各发送 1 条未发帖 · 上轮 ${last} · 下一轮 ${next}`;
+  return `每 ${schedule.intervalHours} 小时按生成顺序轮询历史帖子，为每个未收录且启用的频道推送 1 条，发完后从头继续 · 上轮 ${last} · 下一轮 ${next}`;
 }
 
 export function SecondaryCategoryWorkspace({
@@ -370,7 +370,6 @@ export function SecondaryCategoryWorkspace({
   const [channelCollectionStatus, setChannelCollectionStatus] = useState<'collected' | 'uncollected'>('collected');
   const [channelFilters, setChannelFilters] = useState<{ name: string; identity: string; accountKey: string; status: ResourceStatus | 'ALL' }>({ name: '', identity: '', accountKey: '', status: 'ALL' });
   const [channelSavingId, setChannelSavingId] = useState<string>();
-  const [cleanupSavingId, setCleanupSavingId] = useState<string>();
   const [replaceSavingId, setReplaceSavingId] = useState<string>();
   const [ttlSavingId, setTtlSavingId] = useState<string>();
   const [channelAdminTarget, setChannelAdminTarget] = useState<Channel>();
@@ -500,19 +499,6 @@ export function SecondaryCategoryWorkspace({
     }
   }
 
-  async function setChannelCleanup(channel: Channel, adCleanupEnabled: boolean) {
-    setCleanupSavingId(channel.id);
-    try {
-      await saveResource<Channel>(category.id, 'channels', { adCleanupEnabled }, channel.id);
-      await onProductionChanged();
-      message.success(adCleanupEnabled ? '已开启该频道的广告清理' : '已关闭该频道的广告清理');
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : '广告清理开关更新失败');
-    } finally {
-      setCleanupSavingId(undefined);
-    }
-  }
-
   async function setReplacePreviousPush(channel: Channel, replacePreviousPush: boolean) {
     setReplaceSavingId(channel.id);
     try {
@@ -609,13 +595,6 @@ export function SecondaryCategoryWorkspace({
     },
     { title: '状态', key: 'status', width: 110, render: (_, item) => statusTag(item.status) },
     ...(channelCollectionStatus === 'collected' ? [{
-      title: '广告清理',
-      key: 'cleanup',
-      width: 110,
-      render: (_: unknown, item: Channel) => (
-        <Switch checked={item.adCleanupEnabled} checkedChildren="开" unCheckedChildren="关" loading={cleanupSavingId === item.id} onChange={(checked) => void setChannelCleanup(item, checked)} />
-      ),
-    }, {
       title: <Tooltip title="只作用于广告池推送到这个频道的消息。开启删上一条后，下次推送新广告前会先删掉最近一条。分钟数是新广告的保留时间，留空表示不自毁。">推送处理</Tooltip>,
       key: 'pushLifetime',
       width: 230,
@@ -721,7 +700,7 @@ export function SecondaryCategoryWorkspace({
           {view !== 'produce' && (
             <div className="workspace-delivery">
               <div className="publish-summary">
-                {`普通帖子每轮为全部未收录且启用的频道各分配 1 条未发送帖子 · ${postTargetCount} 个目标频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
+                {`普通帖子按生成时间从旧到新轮询，每轮为每个未收录且启用的频道推送 1 条，发完后从头继续 · ${postTargetCount} 个目标频道 · 使用一级「${parent.name}」的按钮模板${view === 'posts' ? ` · ${scheduleSummary(postSchedule ?? { intervalHours: category.publishIntervalHours ?? 0, lastPublishedAt: null, nextEligibleAt: null })}` : ''}`}
               </div>
               <Card className="workspace-panel workspace-main-panel workspace-delivery-panel" bordered={false}>
                 {view === 'posts' && (
@@ -743,24 +722,25 @@ export function SecondaryCategoryWorkspace({
                       dataSource={posts}
                       locale={{ emptyText: postSendStatus === 'sent'
                         ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有已发送的帖子。" />
-                        : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有待发送的帖子。配图完成后会自动进入。"><Button type="primary" onClick={() => setView('produce')}>去内容生产</Button></Empty> }}
-                      renderItem={(post) => (
+                        : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有可轮询的帖子。配图完成后会进入队列。"><Button type="primary" onClick={() => setView('produce')}>去内容生产</Button></Empty> }}
+                      renderItem={(post) => {
+                        const queuedAgain = Boolean(post.publishedAt || post.deliveryStatus === 'SENT');
+                        const publishLabel = post.deliveryStatus === 'FAILED' ? '重试发送' : queuedAgain ? '再次推送' : '发布';
+                        return (
                         <List.Item actions={[<Space key="actions" size={0} wrap={false}>
-                          {!post.publishedAt && post.deliveryStatus !== 'SENT' && (post.deliveryStatus === 'SENDING'
+                          {post.deliveryStatus === 'SENDING'
                             ? <Button type="link" icon={<SendOutlined />} disabled>发送中</Button>
                             : post.channels.length === 0
-                              ? <Button type="link" icon={<SendOutlined />} onClick={() => void publishPost(post)}>{post.deliveryStatus === 'FAILED' ? '重试发送' : '发布'}</Button>
+                              ? <Button type="link" icon={<SendOutlined />} onClick={() => void publishPost(post)}>{publishLabel}</Button>
                               : <Popconfirm
-                                  title={post.deliveryStatus === 'FAILED' ? '重试发送？' : '发布到频道？'}
-                                  description={post.assignedChannel && post.channels.some((channel) => channel.id === post.assignedChannel?.id)
-                                    ? `将发送到已分配频道“${post.assignedChannel.name}”，成功后不可再次发送。`
-                                    : `将按轮转顺序分配到 1 个未收录且启用的频道，成功后不可再次发送。`}
-                                  okText="发布"
+                                  title={post.deliveryStatus === 'FAILED' ? '重试发送？' : queuedAgain ? '再次推送？' : '发布到频道？'}
+                                  description="按频道轮转再发到 1 个未收录且启用的频道。自动推送仍按生成顺序依次轮询，发完后从头继续。"
+                                  okText={queuedAgain ? '再次推送' : '发布'}
                                   cancelText="取消"
                                   onConfirm={() => void publishPost(post)}
                                 >
-                                  <Button type="link" icon={<SendOutlined />} loading={publishingId === post.id}>{post.deliveryStatus === 'FAILED' ? '重试发送' : '发布'}</Button>
-                                </Popconfirm>)}
+                                  <Button type="link" icon={<SendOutlined />} loading={publishingId === post.id}>{publishLabel}</Button>
+                                </Popconfirm>}
                           <Button type="link" icon={<BookOutlined />} onClick={() => onPreviewPost(post)}>预览</Button>
                           <Popconfirm title="永久删除这篇帖子？" description="内容和关联缩略图将一并删除，无法恢复。" okText="永久删除" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => void removePost(post)}><Button type="link" danger icon={<DeleteOutlined />}>删除</Button></Popconfirm>
                         </Space>]}>
@@ -771,19 +751,20 @@ export function SecondaryCategoryWorkspace({
                               <Text type="secondary">{new Date(postSendStatus === 'sent' && post.publishedAt ? post.publishedAt : post.createdAt).toLocaleString()}</Text>
                               <Text type="secondary">{post.buttons.length} 个按钮</Text>
                               {post.silent ? <Tag>静默发送</Tag> : null}
-                              {post.publishedAt || post.deliveryStatus === 'SENT'
-                                ? <Tag color="success">{post.assignedChannel ? `已发送至 ${post.assignedChannel.name}` : '历史已发送'}</Tag>
-                                : post.deliveryStatus === 'FAILED'
-                                  ? <Tag color="error">发送失败</Tag>
-                                  : post.deliveryStatus === 'SENDING'
-                                    ? <Tag color="processing">发送中</Tag>
+                              {post.deliveryStatus === 'FAILED'
+                                ? <Tag color="error">发送失败</Tag>
+                                : post.deliveryStatus === 'SENDING'
+                                  ? <Tag color="processing">发送中</Tag>
+                                  : queuedAgain
+                                    ? <Tag color="success">{post.assignedChannel ? `已推送至 ${post.assignedChannel.name}` : '已推送，继续排队'}</Tag>
                                     : <Tag color="processing">待发送</Tag>}
-                              {!post.publishedAt && post.assignedChannel ? <Tag>{`已分配 ${post.assignedChannel.name}`}</Tag> : null}
+                              {postSendStatus === 'pending' && queuedAgain ? <Tag>排队中</Tag> : null}
                               {post.publishError ? <Text type="danger" title={post.publishError}>{post.publishError}</Text> : null}
                             </Space>}
                           />
                         </List.Item>
-                      )}
+                        );
+                      }}
                     />
                     {postTotal > 0 && <Pagination style={{ marginTop: 16, textAlign: 'right' }} current={postPage} pageSize={postPageSize} total={postTotal} showSizeChanger pageSizeOptions={[10, 20, 50]} showTotal={(total) => `共 ${total} 篇`} onChange={(page, pageSize) => void loadPosts(page, pageSize)} />}
                     </>
@@ -802,7 +783,7 @@ export function SecondaryCategoryWorkspace({
                     {hasPosts && category.channels.length === 0 && (
                       <Alert type="warning" showIcon className="workspace-alert" message="已有帖子，但还没有绑定频道，无法发布。" />
                     )}
-                    {channelCollectionStatus === 'collected' && <ChannelCleanupPanel categoryId={category.id} parentName={parent.name} onOpenLibrary={() => onSelectCategory(parent.id)} />}
+                    <ChannelCleanupPanel categoryId={category.id} parentName={parent.name} onOpenLibrary={() => onSelectCategory(parent.id)} />
                     <div className="channel-filter-bar">
                       <Input allowClear prefix={<SearchOutlined />} placeholder="搜索名称" value={channelFilters.name} onChange={(event) => setChannelFilters((current) => ({ ...current, name: event.target.value }))} />
                       <Input allowClear prefix={<SearchOutlined />} placeholder="搜索标识" value={channelFilters.identity} onChange={(event) => setChannelFilters((current) => ({ ...current, identity: event.target.value }))} />
